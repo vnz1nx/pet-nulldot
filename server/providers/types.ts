@@ -7,12 +7,21 @@ export interface ChatMessage {
   imageMimeType?: string;
 }
 
+export interface StreamDelta {
+  content?: string;
+  reasoning?: string;
+}
+
+export type StreamCallback = (delta: StreamDelta) => void;
+
 export interface LLMCallOptions {
   provider: ProviderId;
   model: string;
   messages: ChatMessage[];
   temperature?: number;
   maxTokens?: number;
+  onStream?: StreamCallback;
+  forceThinking?: boolean;
 }
 
 export interface LLMResponse {

@@ -9,6 +9,7 @@ export const SKILLS_DIR = path.join(DATA_DIR, "skills");
 export const CUSTOM_ASSETS_DIR = path.join(DATA_DIR, "custom-assets");
 export const DB_PATH = path.join(DATA_DIR, "null-dot.db");
 export const SECRETS_PATH = path.join(DATA_DIR, "secrets.json");
+export const GUIDELINES_PATH = path.join(DATA_DIR, "diretrizes.md");
 
 export interface ProviderSecrets {
   openaiApiKey?: string;
@@ -45,6 +46,9 @@ export interface ModelConfig {
   petWalking: boolean;
   petSkin: "vnz-auto" | "vnz-digital" | "vnz-casual" | "null-signal";
   petActivity: PetActivity;
+  petRoutineEnabled: boolean;
+  petClimbEnabled: boolean;
+  petTaskReminders: boolean;
 }
 
 export type ProviderId =
@@ -84,7 +88,10 @@ export const DEFAULT_CONFIG: ModelConfig = {
   remoteEnabled: true,
   petWalking: true,
   petSkin: "vnz-auto",
-  petActivity: "walk"
+  petActivity: "walk",
+  petRoutineEnabled: true,
+  petClimbEnabled: true,
+  petTaskReminders: true
 };
 
 export interface ThreadRecord {
@@ -128,6 +135,11 @@ export function ensureDataDirs(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
   fs.mkdirSync(SKILLS_DIR, { recursive: true, mode: 0o700 });
 
+  // Arquivo de diretrizes manuais do usuário (começa em branco para configuração livre)
+  if (!fs.existsSync(GUIDELINES_PATH)) {
+    fs.writeFileSync(GUIDELINES_PATH, "", { encoding: "utf-8", mode: 0o600 });
+  }
+
   // Cria uma skill inicial de exemplo se a pasta estiver vazia
   const starterSkill = path.join(SKILLS_DIR, "rotina-sistema.md");
   if (!fs.existsSync(starterSkill)) {
@@ -137,6 +149,22 @@ export function ensureDataDirs(): void {
       "utf-8"
     );
   }
+}
+
+export function readGuidelines(): string {
+  ensureDataDirs();
+  try {
+    return fs.readFileSync(GUIDELINES_PATH, "utf-8");
+  } catch {
+    return "";
+  }
+}
+
+export function saveGuidelines(content: string): string {
+  ensureDataDirs();
+  const normalized = content.replace(/\r\n/g, "\n");
+  fs.writeFileSync(GUIDELINES_PATH, normalized, { encoding: "utf-8", mode: 0o600 });
+  return normalized;
 }
 
 export function getDb(): DatabaseSync {
@@ -296,16 +324,61 @@ export function listMemories(limit = 80): MemoryRecord[] {
 }
 
 export function addMemory(content: string, category = "geral", importance = 3): MemoryRecord {
+  const cleaned = content.trim();
+  const safeCategory = (category || "geral").trim() || "geral";
+  const clampedImp = Math.max(1, Math.min(5, Number.isFinite(importance) ? Math.round(importance) : 3));
   const now = Date.now();
+  const db = getDb();
+
+  // Deduplica registros idênticos (case-insensitive) atualizando categoria/importância/timestamp
+  const existing = db
+    .prepare("SELECT * FROM memories WHERE lower(trim(content)) = lower(?) LIMIT 1")
+    .get(cleaned) as MemoryRecord | undefined;
+
+  if (existing) {
+    db.prepare("UPDATE memories SET category = ?, content = ?, importance = ?, created_at = ? WHERE id = ?").run(
+      safeCategory,
+      cleaned,
+      clampedImp,
+      now,
+      existing.id
+    );
+    return { id: existing.id, category: safeCategory, content: cleaned, importance: clampedImp, created_at: now };
+  }
+
   const id = `mem_${crypto.randomUUID().slice(0, 12)}`;
-  getDb()
-    .prepare("INSERT INTO memories (id, category, content, importance, created_at) VALUES (?, ?, ?, ?, ?)")
-    .run(id, category, content, Math.max(1, Math.min(5, importance)), now);
-  return { id, category, content, importance, created_at: now };
+  db.prepare("INSERT INTO memories (id, category, content, importance, created_at) VALUES (?, ?, ?, ?, ?)").run(
+    id,
+    safeCategory,
+    cleaned,
+    clampedImp,
+    now
+  );
+  return { id, category: safeCategory, content: cleaned, importance: clampedImp, created_at: now };
 }
 
 export function deleteMemory(id: string): void {
   getDb().prepare("DELETE FROM memories WHERE id = ?").run(id);
+}
+
+export function deleteMemoryByQuery(idOrQuery: string): MemoryRecord[] {
+  const q = idOrQuery.trim();
+  if (!q) return [];
+  const db = getDb();
+
+  const byId = db.prepare("SELECT * FROM memories WHERE id = ?").get(q) as MemoryRecord | undefined;
+  if (byId) {
+    db.prepare("DELETE FROM memories WHERE id = ?").run(byId.id);
+    return [byId];
+  }
+
+  const all = listMemories(200);
+  const needle = q.toLowerCase();
+  const matched = all.filter((m) => m.content.toLowerCase().includes(needle) || m.category.toLowerCase() === needle);
+  for (const m of matched) {
+    db.prepare("DELETE FROM memories WHERE id = ?").run(m.id);
+  }
+  return matched;
 }
 
 export function listSchedules(): ScheduleRecord[] {

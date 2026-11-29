@@ -1,4 +1,5 @@
 import vm from "node:vm";
+import { closeDesktopApp, listInstalledApps, openDesktopApp, openFileOrPath } from "./applications.js";
 import { directTools } from "./tools.js";
 
 /**
@@ -26,9 +27,18 @@ class PersistentDotRepl {
       fs: {
         read: directTools.fsRead,
         write: directTools.fsWrite,
+        edit: directTools.fsEdit,
+        append: directTools.fsAppend,
+        find: directTools.fsFind,
         list: directTools.fsList,
         search: directTools.fsSearch
       },
+      app: {
+        open: openDesktopApp,
+        close: closeDesktopApp,
+        list: listInstalledApps
+      },
+      openPath: openFileOrPath,
       shell: directTools.shellExec,
       browser: directTools.browser,
       desktop: {
@@ -37,6 +47,7 @@ class PersistentDotRepl {
       },
       memory: {
         save: directTools.memorySave,
+        delete: directTools.memoryDelete,
         list: directTools.memoryList
       },
       skills: {

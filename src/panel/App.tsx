@@ -59,11 +59,15 @@ interface ModelConfig {
   petWalking: boolean;
   petSkin: "vnz-auto" | "vnz-digital" | "vnz-casual" | "null-signal";
   petActivity?: PetActivity;
+  petRoutineEnabled: boolean;
+  petClimbEnabled: boolean;
+  petTaskReminders: boolean;
 }
 
 interface HealthData {
   ok: boolean;
   pet: { state: string; bubble?: string };
+  petIdentity?: { userName: string; petName: string };
   studyTimer?: StudyTimerState;
   bonsai?: BonsaiRuntimeStatus;
   providers: ProviderStatus[];
@@ -117,6 +121,14 @@ interface ScheduleRecord {
   last_result: string | null;
 }
 
+interface LiveStreamState {
+  threadId: string;
+  phase: "start" | "streaming" | "tool" | "done";
+  content: string;
+  reasoning: string;
+  status?: string;
+}
+
 const MODE_LABELS: Record<RouterMode, { label: string; desc: string }> = {
   auto: { label: "Auto-Roteador", desc: "Escolhe o melhor modelo por tarefa" },
   manual: { label: "Manual", desc: "Usa 1 modelo fixo escolhido por você" },
@@ -132,8 +144,13 @@ export function App() {
   const [messages, setMessages] = useState<MessageRecord[]>([]);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
+  const [liveStream, setLiveStream] = useState<LiveStreamState | null>(null);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [memories, setMemories] = useState<MemoryRecord[]>([]);
+  const [guidelines, setGuidelines] = useState("");
+  const [guidelinesPath, setGuidelinesPath] = useState("~/.null-dot/diretrizes.md");
+  const [guidelinesDirty, setGuidelinesDirty] = useState(false);
+  const [savingGuidelines, setSavingGuidelines] = useState(false);
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [schedules, setSchedules] = useState<ScheduleRecord[]>([]);
   const [toast, setToast] = useState<string | null>(null);
@@ -152,6 +169,8 @@ export function App() {
   const [newSchedule, setNewSchedule] = useState({ name: "", cron_expr: "0 8 * * *", prompt: "" });
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const guidelinesDirtyRef = useRef(false);
+  guidelinesDirtyRef.current = guidelinesDirty;
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -180,14 +199,19 @@ export function App() {
   }, []);
 
   const refreshAutonomy = useCallback(async () => {
-    const [m, sk, sch] = await Promise.all([
+    const [m, sk, sch, gd] = await Promise.all([
       apiFetch<{ memories: MemoryRecord[] }>("/api/memories"),
       apiFetch<{ skills: SkillItem[] }>("/api/skills"),
-      apiFetch<{ schedules: ScheduleRecord[] }>("/api/schedules")
+      apiFetch<{ schedules: ScheduleRecord[] }>("/api/schedules"),
+      apiFetch<{ content: string; path: string }>("/api/guidelines")
     ]);
     setMemories(m.memories);
     setSkills(sk.skills);
     setSchedules(sch.schedules);
+    setGuidelinesPath(gd.path);
+    if (!guidelinesDirtyRef.current) {
+      setGuidelines(gd.content);
+    }
   }, []);
 
   useEffect(() => {
@@ -213,6 +237,33 @@ export function App() {
           if (cur === p.threadId) void refreshMessages(p.threadId);
           return cur;
         });
+      } else if (evt.type === "memories:updated") {
+        const p = evt.payload as { memories?: MemoryRecord[] };
+        if (Array.isArray(p.memories)) {
+          setMemories(p.memories);
+        } else {
+          void refreshAutonomy();
+        }
+      } else if (evt.type === "guidelines:updated") {
+        const p = evt.payload as { content?: string; path?: string };
+        if (p.path) setGuidelinesPath(p.path);
+        if (typeof p.content === "string" && !guidelinesDirtyRef.current) {
+          setGuidelines(p.content);
+        }
+      } else if (evt.type === "chat:stream") {
+        const p = evt.payload as Partial<LiveStreamState> & { threadId?: string };
+        if (!p.threadId) return;
+        if (p.phase === "done") {
+          setLiveStream((cur) => (cur?.threadId === p.threadId ? null : cur));
+        } else {
+          setLiveStream((cur) => ({
+            threadId: p.threadId!,
+            phase: p.phase ?? cur?.phase ?? "streaming",
+            content: p.content !== undefined ? p.content : cur && cur.threadId === p.threadId ? cur.content : "",
+            reasoning: p.reasoning !== undefined ? p.reasoning : cur && cur.threadId === p.threadId ? cur.reasoning : "",
+            status: p.status ?? (p.phase === "streaming" ? undefined : cur?.status)
+          }));
+        }
       } else if (evt.type === "pet:state") {
         setHealth((prev) => (prev ? { ...prev, pet: evt.payload as { state: string; bubble?: string } } : prev));
       } else if (evt.type === "pet:study") {
@@ -245,8 +296,8 @@ export function App() {
   }, [activeThreadId, refreshMessages]);
 
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, sending]);
+    chatEndRef.current?.scrollIntoView({ behavior: liveStream ? "auto" : "smooth" });
+  }, [messages, sending, liveStream?.content, liveStream?.reasoning, liveStream?.status]);
 
   useEffect(() => {
     if (!health?.studyTimer?.running) return;
@@ -287,8 +338,10 @@ export function App() {
         method: "POST",
         body: JSON.stringify({ threadId: tid, message: text })
       });
+      setLiveStream(null);
       await Promise.all([refreshMessages(tid), refreshThreads()]);
     } catch (err) {
+      setLiveStream(null);
       notify(err instanceof Error ? err.message : String(err));
     } finally {
       setSending(false);
@@ -619,7 +672,13 @@ export function App() {
                           </details>
                         )}
 
-                        <div className="whitespace-pre-wrap break-words">{m.content}</div>
+                        <div className="whitespace-pre-wrap break-words">
+                          {meta?.steps?.some(step => step.tool === "web_search")
+                            ? m.content.split(/^(https?:\/\/[^\s]+)$/m).map((part, index) => index % 2 === 1
+                              ? <a key={index} href={part} target="_blank" rel="noopener noreferrer" className="break-all text-sky-300 hover:underline">{part}</a>
+                              : part)
+                            : m.content}
+                        </div>
 
                         {meta?.contributions && meta.contributions.length > 1 && (
                           <details className="mt-2.5 rounded-lg border border-[#252a3a] bg-[#0b0d12] p-2 text-xs">
@@ -645,8 +704,41 @@ export function App() {
                   );
                 })}
 
-                {sending && (
-                  <div className="font-crt text-xs text-[#ff6b63]">● Null Dot processando...</div>
+                {(sending || (liveStream && liveStream.threadId === activeThreadId)) && (
+                  <div className="flex justify-start">
+                    <div className="max-w-3xl rounded-2xl border border-emerald-500/35 bg-[#12151f] px-4 py-3 text-sm leading-relaxed text-zinc-200">
+                      <div className="mb-1.5 flex items-center gap-2 font-crt text-[10px] text-emerald-400">
+                        <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+                        <span>
+                          {liveStream?.threadId === activeThreadId && liveStream.status
+                            ? liveStream.status
+                            : liveStream?.threadId === activeThreadId && liveStream.content
+                              ? "Respondendo ao vivo..."
+                              : "Processando..."}
+                        </span>
+                      </div>
+
+                      {liveStream?.threadId === activeThreadId && liveStream.reasoning && (
+                        <details open={!liveStream.content} className="mb-2 rounded-lg border border-[#252a3a] bg-[#0b0d12] p-2 text-xs">
+                          <summary className="cursor-pointer font-crt text-[11px] text-purple-300">
+                            🧠 Raciocínio ao vivo
+                          </summary>
+                          <div className="mt-1.5 whitespace-pre-wrap text-xs text-zinc-400">
+                            {liveStream.reasoning}
+                          </div>
+                        </details>
+                      )}
+
+                      {liveStream?.threadId === activeThreadId && liveStream.content ? (
+                        <div className="whitespace-pre-wrap break-words">
+                          {liveStream.content}
+                          <span className="ml-0.5 inline-block animate-pulse text-emerald-400">▋</span>
+                        </div>
+                      ) : (
+                        <div className="font-crt text-xs text-zinc-400">Aguardando resposta...</div>
+                      )}
+                    </div>
+                  </div>
                 )}
                 <div ref={chatEndRef} />
               </div>
@@ -657,7 +749,7 @@ export function App() {
                   <input
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
-                    placeholder="Diga ao Null o que fazer no seu PC ou pergunte aos modelos unidos..."
+                    placeholder="Peça uma tarefa ou use /pesquisar para buscar na internet."
                     className="min-w-0 flex-1 rounded-xl border border-[#2a2f40] bg-[#141722] px-3.5 py-2.5 text-sm text-white outline-none focus:border-[#ff3b30]"
                   />
                   <button
@@ -941,6 +1033,73 @@ export function App() {
               {shotPreview && (
                 <img src={shotPreview} alt="Screenshot" className="mt-3 max-h-56 rounded-lg border border-[#2a3040]" />
               )}
+            </div>
+
+            {/* Diretrizes Manuais do Assistente */}
+            <div className="rounded-xl border border-[#242838] bg-[#11141d] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-crt text-xs font-bold uppercase tracking-wider text-purple-300">
+                    Diretrizes Manuais do Assistente
+                  </h3>
+                  <p className="mt-0.5 text-xs text-zinc-400">
+                    Arquivo <code className="font-crt text-zinc-300">{guidelinesPath}</code>. Sem regras fixas no código: o que você escrever aqui entra direto no topo do prompt na próxima mensagem.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={savingGuidelines || (!guidelines && !guidelinesDirty)}
+                    onClick={async () => {
+                      setSavingGuidelines(true);
+                      try {
+                        await apiFetch("/api/guidelines", {
+                          method: "PUT",
+                          body: JSON.stringify({ content: "" })
+                        });
+                        setGuidelines("");
+                        setGuidelinesDirty(false);
+                        notify("Diretrizes limpas (em branco).");
+                      } finally {
+                        setSavingGuidelines(false);
+                      }
+                    }}
+                    className="rounded-lg border border-[#2c3244] bg-[#181c28] px-3 py-1.5 text-xs text-zinc-300 hover:border-red-500/50 hover:text-red-300 disabled:opacity-40"
+                  >
+                    Deixar em branco
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingGuidelines}
+                    onClick={async () => {
+                      setSavingGuidelines(true);
+                      try {
+                        await apiFetch("/api/guidelines", {
+                          method: "PUT",
+                          body: JSON.stringify({ content: guidelines })
+                        });
+                        setGuidelinesDirty(false);
+                        notify("Diretrizes salvas — já valem na próxima mensagem.");
+                      } finally {
+                        setSavingGuidelines(false);
+                      }
+                    }}
+                    className="rounded-lg bg-purple-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-purple-500 disabled:opacity-40"
+                  >
+                    {savingGuidelines ? "Salvando..." : guidelinesDirty ? "Salvar Diretrizes *" : "Salvar Diretrizes"}
+                  </button>
+                </div>
+              </div>
+              <textarea
+                rows={7}
+                value={guidelines}
+                onChange={(e) => {
+                  setGuidelines(e.target.value);
+                  setGuidelinesDirty(true);
+                }}
+                placeholder="(Em branco) Escreva aqui as diretrizes, personalidade, nome e regras do seu assistente..."
+                className="mt-3 w-full rounded-lg border border-[#2a3040] bg-[#0b0d13] p-3 font-crt text-xs leading-relaxed text-zinc-100 outline-none focus:border-purple-400"
+              />
             </div>
 
             {/* Memórias + Agendamentos + Skills */}
@@ -1254,7 +1413,12 @@ export function App() {
                 )}
               </div>
 
-              <div className="mt-4 flex flex-wrap items-center gap-3">
+              <div className="mt-4 flex flex-col gap-2">
+                {cfg.petSkin === "null-signal" && (
+                  <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                    <strong>Modo clássico Null Signal ativo:</strong> a Rotina Viva, Escalada de Tela e as ações rápidas abaixo são exclusivas do <strong>Mini-vnz1nxz</strong> (Automático, Digital ou Casual).
+                  </div>
+                )}
                 <label className="flex items-center gap-2 text-xs">
                   <input
                     type="checkbox"
@@ -1263,7 +1427,109 @@ export function App() {
                   />
                   <span>Andar autonomamente pela barra inferior (todos os monitores)</span>
                 </label>
+                <label
+                  title={cfg.petSkin === "null-signal" ? "Exclusivo do Mini-vnz1nxz (Digital/Casual)" : undefined}
+                  className={`flex items-center gap-2 text-xs ${cfg.petSkin === "null-signal" ? "cursor-not-allowed opacity-50" : ""}`}
+                >
+                  <input
+                    type="checkbox"
+                    disabled={cfg.petSkin === "null-signal"}
+                    checked={cfg.petRoutineEnabled !== false}
+                    onChange={(e) => updateConfig({ petRoutineEnabled: e.target.checked })}
+                  />
+                  <span>
+                    <strong>Rotina Viva Automática</strong> — bebe água, senta e lê, ouve música, treina, troca de roupa e boceja{" "}
+                    <span className="text-zinc-400">(Mini-vnz1nxz)</span>
+                  </span>
+                </label>
+                <label
+                  title={cfg.petSkin === "null-signal" ? "Exclusivo do Mini-vnz1nxz (Digital/Casual)" : undefined}
+                  className={`flex items-center gap-2 text-xs ${cfg.petSkin === "null-signal" ? "cursor-not-allowed opacity-50" : ""}`}
+                >
+                  <input
+                    type="checkbox"
+                    disabled={cfg.petSkin === "null-signal"}
+                    checked={cfg.petClimbEnabled !== false}
+                    onChange={(e) => updateConfig({ petClimbEnabled: e.target.checked })}
+                  />
+                  <span>
+                    <strong>Escalar Palavras &amp; Janelas da Tela</strong> — explora e escala textos/bordas quando a página está parada{" "}
+                    <span className="text-zinc-400">(Mini-vnz1nxz)</span>
+                  </span>
+                </label>
+                <label className="flex items-center gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={cfg.petTaskReminders !== false}
+                    onChange={(e) => updateConfig({ petTaskReminders: e.target.checked })}
+                  />
+                  <span>
+                    <strong>Lembretes do TaskHub nos Balões</strong> — avisa tarefas pendentes e faz perguntas rápidas (somente leitura)
+                  </span>
+                </label>
               </div>
+
+              <div className="mt-4">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-crt text-[11px] font-bold uppercase tracking-wider text-zinc-300">
+                    Ações Rápidas da Rotina Viva (Mini-vnz1nxz)
+                  </span>
+                  {cfg.petSkin === "null-signal" && (
+                    <span className="font-crt text-[10px] text-amber-300">
+                      Troque para Mini-vnz1nxz (Automático/Digital/Casual) para usar
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {(
+                    [
+                      ["drink", "💧 Água", "Beber água agora"],
+                      ["read", "📚 Ler", "Sentar e ler um livro"],
+                      ["music", "🎧 Música", "Colocar fone e curtir música"],
+                      ["nap", "😴 Cochilo c/ Música", "Cochilar de fone ouvindo som calmo"],
+                      ["watch-movie", "🍿 Assistir Filme", "Deitar com pipoca assistindo filme/vídeo"],
+                      ["biceps", "💪 Bíceps", "Fazer rosca bíceps com haltere"],
+                      ["pushup", "🏋️ Flexão", "Fazer flexões no chão"],
+                      ["climb", "🧗 Escalar Tela", "Analisar e escalar palavras/janelas da tela agora"],
+                      ["wardrobe", "👕 Trocar Roupa", "Trocar roupa com efeito brilhante"],
+                      ["yawn", "🥱 Bocejar", "Bocejar/espreguiçar"]
+                    ] as const
+                  ).map(([action, label, title]) => {
+                    const disabled = cfg.petSkin === "null-signal";
+                    return (
+                      <button
+                        key={action}
+                        type="button"
+                        disabled={disabled}
+                        title={disabled ? "Exclusivo do Mini-vnz1nxz (Digital/Casual)" : title}
+                        onClick={async () => {
+                          if (disabled) return;
+                          try {
+                            const res = await apiFetch<{ ok?: boolean; ignored?: boolean; reason?: string }>(
+                              "/api/pet/routine-action",
+                              {
+                                method: "POST",
+                                body: JSON.stringify({ action })
+                              }
+                            );
+                            if (res.ignored) {
+                              notify(res.reason || "Exclusivo do Mini-vnz1nxz (Digital/Casual).");
+                            } else {
+                              notify(`Ação acionada: ${label}`);
+                            }
+                          } catch (err) {
+                            notify(err instanceof Error ? err.message : String(err));
+                          }
+                        }}
+                        className="rounded-lg border border-cyan-500/35 bg-cyan-500/10 px-3 py-1.5 font-crt text-xs text-cyan-200 transition hover:border-cyan-400 hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:border-zinc-700 disabled:bg-zinc-800/40 disabled:text-zinc-500 disabled:opacity-60"
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               <div className="mt-3 flex flex-wrap gap-2">
                 {["idle", "running-right", "running-left", "waving", "jumping", "running", "waiting", "review", "failed"].map(
                   (st) => (

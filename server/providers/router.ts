@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { getConfig, loadSecrets, type ModelConfig, type ProviderId } from "../db.js";
-import type { ChatMessage, LLMResponse, ProviderStatus } from "./types.js";
+import type { ChatMessage, LLMResponse, ProviderStatus, StreamCallback } from "./types.js";
 import { callOpenAICompatible } from "./openai.js";
 import { callGemini } from "./gemini.js";
 import { callAnthropic } from "./anthropic.js";
@@ -146,11 +146,17 @@ export function defaultModelFor(provider: ProviderId, cfg: ModelConfig): string 
   }
 }
 
+export interface ModelCallExtras {
+  onStream?: StreamCallback;
+  forceThinking?: boolean;
+}
+
 export async function callSingleModel(
   provider: ProviderId,
   model: string,
   messages: ChatMessage[],
-  temperature = 0.3
+  temperature = 0.3,
+  extras?: ModelCallExtras
 ): Promise<LLMResponse> {
   const cfg = getConfig();
   const secrets = loadSecrets();
@@ -158,7 +164,12 @@ export async function callSingleModel(
 
   switch (provider) {
     case "bonsai-local":
-      return callBonsaiLocal({ model: targetModel, messages });
+      return callBonsaiLocal({
+        model: targetModel,
+        messages,
+        onStream: extras?.onStream,
+        forceThinking: extras?.forceThinking
+      });
     case "codex-cli":
       return callCodexCli({ model: targetModel, messages });
     case "openai":
@@ -258,7 +269,8 @@ async function pickAutoModel(messages: ChatMessage[], cfg: ModelConfig): Promise
  */
 export async function routeChat(
   messages: ChatMessage[],
-  override?: { mode?: ModelConfig["mode"]; provider?: ProviderId; model?: string }
+  override?: { mode?: ModelConfig["mode"]; provider?: ProviderId; model?: string },
+  extras?: ModelCallExtras
 ): Promise<RoutedResult> {
   const cfg = getConfig();
   const mode = override?.mode ?? cfg.mode;
@@ -266,7 +278,7 @@ export async function routeChat(
   if (mode === "manual") {
     const provider = override?.provider ?? cfg.activeProvider;
     const model = override?.model ?? cfg.activeModel;
-    const res = await callSingleModel(provider, model, messages);
+    const res = await callSingleModel(provider, model, messages, 0.3, extras);
     return {
       mode,
       finalContent: res.content,
@@ -278,7 +290,7 @@ export async function routeChat(
   if (mode === "auto") {
     const chosen = await pickAutoModel(messages, cfg);
     try {
-      const res = await callSingleModel(chosen.provider, chosen.model, messages);
+      const res = await callSingleModel(chosen.provider, chosen.model, messages, 0.3, extras);
       return {
         mode,
         finalContent: res.content,
@@ -288,7 +300,7 @@ export async function routeChat(
     } catch (err) {
       // Fallback transparente offline: se o provedor de nuvem falhar por falta de rede, assume o Bonsai local
       if (chosen.provider !== "bonsai-local" && isBonsaiInstalled() && isNetworkFailure(err)) {
-        const res = await callSingleModel("bonsai-local", BONSAI_MODEL_ID, messages);
+        const res = await callSingleModel("bonsai-local", BONSAI_MODEL_ID, messages, 0.3, extras);
         return {
           mode,
           finalContent: res.content,

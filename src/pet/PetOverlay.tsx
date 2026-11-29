@@ -1,34 +1,96 @@
-import { useEffect, useRef, useState } from "react";
-import { apiFetch, connectWs, type DisplayWorkArea, type InputRect, type StudyTimerState } from "../api";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  apiFetch,
+  connectWs,
+  type DisplayWorkArea,
+  type InputRect,
+  type PetConfigPayload,
+  type PetContextResponse,
+  type PetIdentity,
+  type PetReminderAckRequest,
+  type PetReminderEventPayload,
+  type PetRoutineAction as ApiRoutineAction,
+  type PetRoutineActionPayload,
+  type PetScreenEventPayload,
+  type ScreenContextSnapshot,
+  type StudyTimerState,
+  type TaskHubSummary,
+  type TaskReminder
+} from "../api";
 import {
   createGazeState,
   drawBedBack,
   drawBedFront,
+  drawBicepsScene,
+  drawCalmNapScene,
+  drawClimbEffects,
   drawDeskAndLaptop,
   drawDeskBack,
   drawDevotionalScene,
+  drawDrinkScene,
+  drawLedgeSitScene,
+  drawMovieWatchScene,
+  drawMusicScene,
   drawPetHeart,
   drawPrayerScene,
+  drawPushupScene,
+  drawReadBack,
+  drawReadScene,
   drawStolenMouseAnimation,
   drawStudyScene,
   drawSweatDrops,
+  drawWallClimbScene,
+  drawWardrobeSparkle,
+  drawYawnBubble,
   easeSmoothstep,
   followCriticalSpring,
   formatStudyClock,
   formatStudySummary,
+  isRoutineAtlasReady,
   MOV_ATLAS,
   MOV_CELL,
   MOV_OUTFIT_META,
   MOV_POSE,
   MOV_TRACKS,
   paintMovDizzyEyes,
+  ROUTINE_ATLAS,
   sampleTrackFrame,
   transitionFrame,
+  type ClimbVisualPhase,
   type GazeState,
   type OutfitKind,
   type PetActivity,
+  type PetManualRoutineTrigger,
   type PetSkinId
 } from "./miniVnzData";
+import {
+  abortClimb,
+  buildTaskHubReminderPrompt,
+  cancelRoutineAction,
+  createClimbState,
+  createRoutineDirector,
+  createThrowPhysics,
+  findDisplayForWalkX,
+  getCombinedBounds,
+  pickClimbTarget,
+  pickContextualLine,
+  pickInteractivePrompt,
+  shouldStartThrow,
+  startClimbOnPlatform,
+  stepClimbMotion,
+  stepRoutineDirector,
+  stepThrowPhysics,
+  triggerRoutineAction,
+  type ClimbAbortReason,
+  type ClimbState,
+  type InteractivePrompt,
+  type InteractivePromptCategory,
+  type InteractivePromptOption,
+  type MediaKind,
+  type RoutineActiveKind,
+  type RoutineDirectorState,
+  type ThrowPhysicsState
+} from "./petPhysics";
 
 type AnimState =
   | "idle"
@@ -87,6 +149,21 @@ interface MouseStealState {
   grabStarted: boolean;
 }
 
+type InputVisualMode =
+  | PetActivity
+  | "drink"
+  | "read"
+  | "yawn"
+  | "wardrobe"
+  | "music"
+  | "biceps"
+  | "pushup"
+  | "watch-movie"
+  | "nap"
+  | "climb"
+  | "ledge-sit"
+  | "throwing";
+
 const WIN_W = 148;
 const WIN_H = 148;
 const FLOOR_Y = 138;
@@ -111,6 +188,7 @@ const ATTENTION_DURATION_MS = 7000;
 const ATTENTION_COOLDOWN_MS = 2400;
 const DROP_PAUSE_NORMAL_MS = 950;
 const DROP_PAUSE_SHAKEN_MS = 260;
+
 const MOUSE_STEAL_ESCAPE_LINES = [
   "Eita, escapou! 😅",
   "Ei, você pegou de volta! 😆",
@@ -124,43 +202,6 @@ const MOUSE_STEAL_GRAB_LINES = [
 
 // Ajustes de encaixe visual para os modos fixos (calibrados exatamente contra miniVnzData.ts em 148x148)
 const PC_SEAT_OFFSET_Y = 0;
-
-const CHAT_LINES: Record<PetActivity, string[]> = {
-  walk: [
-    "E aí vnzinxz, bora codar?",
-    "Tô de olho nesse projeto 👀",
-    "Já bebeu água?",
-    "Se precisar, tô no topo!",
-    "Qual a missão de hoje?",
-    "1 clique e eu sento no PC!"
-  ],
-  pc: [
-    "Codando firme aqui 💻",
-    "Tô de olho nesse projeto 👀",
-    "Já bebeu água, vnzinxz?",
-    "Se precisar, clica aqui!",
-    "Café + código, combo perfeito!"
-  ],
-  devotional: [
-    "Que paz no devocional 📖",
-    "Palavra boa demais hoje!",
-    "Recarregando a alma ✨"
-  ],
-  prayer: [
-    "Em oração silenciosa 🙏",
-    "Paz que excede tudo ✨"
-  ],
-  bed: [
-    "Zzz... descansando um pouco",
-    "Só mais 5 minutinhos... 💤"
-  ],
-  study: [
-    "Foco total nos estudos! 📚",
-    "Bora garantir essa aprovação! 🔥",
-    "1 clique pausa o cronômetro ⏱️",
-    "Sem distrações, você consegue! 💪"
-  ]
-};
 
 const ACTIVITY_BUBBLES: Record<PetActivity, string> = {
   walk: "Voltando a andar!",
@@ -191,65 +232,45 @@ function randRange(lo: number, hi: number): number {
   return lo + Math.random() * (hi - lo);
 }
 
-function findDisplayForPoint(displays: DisplayWorkArea[], cx: number, cy: number): DisplayWorkArea {
-  for (const d of displays) {
-    if (cx >= d.x && cx <= d.x + d.width && cy >= d.y && cy <= d.y + d.height) {
-      return d;
-    }
-  }
-  let best: DisplayWorkArea | null = null;
-  let bestDist = Infinity;
-  for (const d of displays) {
-    const dx = cx < d.x ? d.x - cx : cx > d.x + d.width ? cx - (d.x + d.width) : 0;
-    const dy = cy < d.y ? d.y - cy : cy > d.y + d.height ? cy - (d.y + d.height) : 0;
-    const dist = Math.hypot(dx, dy);
-    if (dist < bestDist) {
-      bestDist = dist;
-      best = d;
-    }
-  }
-  return best ?? displays.find((d) => d.primary) ?? displays[0] ?? { id: 0, x: 0, y: 0, width: 1920, height: 1080, primary: true };
+function isValidActivity(val: unknown): val is PetActivity {
+  return val === "walk" || val === "pc" || val === "devotional" || val === "prayer" || val === "bed" || val === "study";
+}
+
+function isValidRoutineTrigger(val: unknown): val is PetManualRoutineTrigger {
+  return (
+    val === "drink" ||
+    val === "read" ||
+    val === "climb" ||
+    val === "wardrobe" ||
+    val === "yawn" ||
+    val === "music" ||
+    val === "biceps" ||
+    val === "pushup" ||
+    val === "watch-movie" ||
+    val === "nap"
+  );
+}
+
+function isNullDotWindow(app?: string, title?: string): boolean {
+  const hay = `${app ?? ""} ${title ?? ""}`.toLowerCase();
+  return hay.includes("null dot") || hay.includes("null-dot") || hay.includes("nulldot");
 }
 
 /**
- * Seleciona o monitor correspondente à coordenada X atual durante a caminhada multi-monitor,
- * permitindo cruzar suavemente entre monitores de alturas diferentes.
+ * Chave estável de janela/aba: remove contadores dinâmicos do título (ex.: "976 MB", "(3) ", "12:34", "45%")
+ * para a escalada não abortar à toa quando o Chrome só atualiza números na mesma aba.
  */
-function findDisplayForWalkX(displays: DisplayWorkArea[], cx: number, cy: number): DisplayWorkArea {
-  const horizMatches = displays.filter((d) => cx >= d.x && cx <= d.x + d.width);
-  if (horizMatches.length === 1) return horizMatches[0];
-  if (horizMatches.length > 1) {
-    let best = horizMatches[0];
-    let bestDy = Infinity;
-    for (const d of horizMatches) {
-      const dy = cy < d.y ? d.y - cy : cy > d.y + d.height ? cy - (d.y + d.height) : 0;
-      if (dy < bestDy) {
-        bestDy = dy;
-        best = d;
-      }
-    }
-    return best;
-  }
-  return findDisplayForPoint(displays, cx, cy);
-}
-
-function getCombinedBounds(displays: DisplayWorkArea[]) {
-  if (displays.length === 0) return { minX: 0, minY: 0, maxX: 1920, maxY: 1080 };
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const d of displays) {
-    minX = Math.min(minX, d.x);
-    minY = Math.min(minY, d.y);
-    maxX = Math.max(maxX, d.x + d.width);
-    maxY = Math.max(maxY, d.y + d.height);
-  }
-  return { minX, minY, maxX, maxY };
-}
-
-function isValidActivity(val: unknown): val is PetActivity {
-  return val === "walk" || val === "pc" || val === "devotional" || val === "prayer" || val === "bed" || val === "study";
+function normalizeWindowKey(app?: string, title?: string): string {
+  const cleanTitle = (title ?? "")
+    .toLowerCase()
+    .replace(/^\(\d+\+?\)\s*/, "")
+    .replace(/\d+(?:[.,]\d+)?\s*(?:[kmgt]i?b|bytes?)\b/g, "#")
+    .replace(/\d{1,2}:\d{2}(?::\d{2})?/g, "#")
+    .replace(/\d+(?:[.,]\d+)?\s*%/g, "#")
+    .replace(/\d+/g, "#")
+    .replace(/\s+/g, " ")
+    .trim();
+  return `${(app ?? "").toLowerCase().trim()}|${cleanTitle}`;
 }
 
 function getStudyElapsedSec(timer: StudyTimerState): number {
@@ -257,25 +278,75 @@ function getStudyElapsedSec(timer: StudyTimerState): number {
   return Math.floor(ms / 1000);
 }
 
-function computeInputRects(activity: PetActivity, hasBubble: boolean, dragging: boolean): InputRect[] {
+function computeInputRects(
+  visualMode: InputVisualMode,
+  hasBubble: boolean,
+  bubbleHeightPx: number,
+  dragging: boolean
+): InputRect[] {
   if (dragging) {
     return [{ x: 0, y: 0, w: WIN_W, h: WIN_H }];
   }
   const rects: InputRect[] = [];
-  if (activity === "study") {
+  if (visualMode === "study") {
     rects.push({ x: 8, y: 44, w: 136, h: 102 });
-  } else if (activity === "pc" || activity === "bed") {
+  } else if (visualMode === "pushup" || visualMode === "watch-movie" || visualMode === "nap") {
+    // Em poses deitadas/chão (flexão, filme com pipoca, cochilo), mantém a faixa superior 100% click-through!
+    rects.push({ x: 24, y: 74, w: 100, h: 72 });
+  } else if (visualMode === "pc" || visualMode === "bed") {
     rects.push({ x: 30, y: 44, w: 88, h: 102 });
-  } else if (activity === "devotional" || activity === "prayer") {
+  } else if (visualMode === "devotional" || visualMode === "prayer") {
     rects.push({ x: 40, y: 44, w: 84, h: 102 });
+  } else if (visualMode === "read") {
+    rects.push({ x: 34, y: 44, w: 82, h: 102 });
+  } else if (visualMode === "biceps") {
+    rects.push({ x: 32, y: 44, w: 84, h: 102 });
+  } else if (visualMode === "music") {
+    rects.push({ x: 38, y: 44, w: 78, h: 102 });
+  } else if (visualMode === "drink") {
+    rects.push({ x: 40, y: 44, w: 72, h: 102 });
+  } else if (visualMode === "ledge-sit") {
+    rects.push({ x: 42, y: 44, w: 64, h: 104 });
   } else {
-    // Corpo do personagem + margem confortável para carinho/clique, deixando os cantos vazios click-through
+    // Corpo do personagem + margem confortável para carinho/clique, deixando os cantos vazios 100% click-through
     rects.push({ x: 42, y: 44, w: 64, h: 102 });
   }
+
   if (hasBubble) {
-    rects.push({ x: 4, y: 0, w: 140, h: 40 });
+    const safeH = clamp(Math.ceil(bubbleHeightPx) + 6, 36, 86);
+    rects.push({ x: 2, y: 0, w: 144, h: safeH });
   }
   return rects;
+}
+
+/**
+ * Resolve frame e flip do grid 9x9 de olhar para qualquer modo (full no walk/attention,
+ * moderado nos modos sentados/rotina para manter a pose natural sem nunca parecer quebrado).
+ */
+function sampleLook9x9(
+  g: GazeState,
+  yawLimit: number,
+  pitchLimit: number,
+  fallbackFrame: number,
+  restThreshold = 0.04
+): { frameIndex: number; flip: boolean; yaw: number; pitch: number; active: boolean } {
+  const rawYaw = 0.76 * g.headX.value + 0.24 * g.torsoX.value;
+  const rawPitch = 0.76 * g.headY.value + 0.24 * g.torsoY.value;
+  const yaw = clamp(rawYaw, -yawLimit, yawLimit);
+  const pitch = clamp(rawPitch, -pitchLimit, pitchLimit);
+  const resting = Math.abs(yaw) + Math.abs(pitch) + Math.abs(g.targetX) + Math.abs(g.targetY) < restThreshold;
+  if (resting) {
+    return { frameIndex: fallbackFrame, flip: false, yaw: 0, pitch: 0, active: false };
+  }
+  const column = Math.round(Math.abs(yaw) * 8);
+  const row = Math.round((pitch + 1) * 4);
+  return {
+    frameIndex: MOV_ATLAS.look + row * 9 + column,
+    flip: yaw < 0 && column > 0,
+    yaw,
+    pitch,
+    active: true
+  };
 }
 
 /**
@@ -439,7 +510,9 @@ function drawNullDizzyEyes(ctx: CanvasRenderingContext2D, spriteX: number, sprit
 
 export function PetOverlay() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const bubbleBoxRef = useRef<HTMLDivElement | null>(null);
   const [bubble, setBubble] = useState<string>("");
+  const [activePrompt, setActivePrompt] = useState<InteractivePrompt | null>(null);
   const [serverState, setServerState] = useState<AnimState>("idle");
   const [walkingEnabled, setWalkingEnabled] = useState<boolean>(true);
   const [petSkin, setPetSkin] = useState<PetSkinId>("vnz-auto");
@@ -447,14 +520,33 @@ export function PetOverlay() {
 
   const clickTimerRef = useRef<number | null>(null);
   const localBubbleTimerRef = useRef<number | null>(null);
+  const promptTimerRef = useRef<number | null>(null);
   const bubbleRef = useRef<string>("");
+  const promptRef = useRef<InteractivePrompt | null>(null);
+
+  const clearPromptSynced = () => {
+    if (promptTimerRef.current) {
+      window.clearTimeout(promptTimerRef.current);
+      promptTimerRef.current = null;
+    }
+    promptRef.current = null;
+    setActivePrompt(null);
+  };
 
   const setBubbleSynced = (text: string) => {
     bubbleRef.current = text;
     setBubble(text);
   };
 
-  const showTempBubble = (text: string, ms = 2200) => {
+  const showTempBubble = (text: string, ms = 2400, opts?: { replacePrompt?: boolean }) => {
+    if (!text) return;
+    if (promptRef.current && !opts?.replacePrompt) {
+      // Não sobrescreve pergunta interativa ativa esperando resposta do usuário
+      return;
+    }
+    if (opts?.replacePrompt) {
+      clearPromptSynced();
+    }
     setBubbleSynced(text);
     if (localBubbleTimerRef.current) window.clearTimeout(localBubbleTimerRef.current);
     localBubbleTimerRef.current = window.setTimeout(() => {
@@ -462,6 +554,27 @@ export function PetOverlay() {
         setBubbleSynced("");
       }
     }, ms);
+  };
+
+  const showInteractivePrompt = (prompt: InteractivePrompt) => {
+    if (localBubbleTimerRef.current) {
+      window.clearTimeout(localBubbleTimerRef.current);
+      localBubbleTimerRef.current = null;
+    }
+    setBubbleSynced("");
+    if (promptTimerRef.current) {
+      window.clearTimeout(promptTimerRef.current);
+      promptTimerRef.current = null;
+    }
+    promptRef.current = prompt;
+    setActivePrompt(prompt);
+    const ttl = clamp(prompt.ttlMs || 15000, 9000, 22000);
+    promptTimerRef.current = window.setTimeout(() => {
+      if (promptRef.current?.id === prompt.id) {
+        promptRef.current = null;
+        setActivePrompt(null);
+      }
+    }, ttl);
   };
 
   const stateRef = useRef<{
@@ -485,6 +598,11 @@ export function PetOverlay() {
     particles: Particle[];
     hearts: FloatingHeart[];
     lastResolvedOutfit: OutfitKind;
+    autoOutfitOverride: OutfitKind | null;
+    wardrobeSwapped: boolean;
+    wardrobeSparkleUntil: number;
+    wardrobeSparkleStart: number;
+    wardrobeSparkleOutfit: OutfitKind;
     nullFrame: number;
     nullFrameTimerMs: number;
     skin: PetSkinId;
@@ -492,6 +610,44 @@ export function PetOverlay() {
     serverStateChangedAt: number;
     walking: boolean;
     activity: PetActivity;
+    // Novas flags de comportamento vivo
+    routineEnabled: boolean;
+    climbEnabled: boolean;
+    taskRemindersEnabled: boolean;
+    // Identidade da memória + contexto de tela + TaskHub
+    identity: PetIdentity;
+    activeApp: string;
+    activeTitle: string;
+    isFullscreen: boolean;
+    mediaPlaying: boolean;
+    mediaKind: MediaKind;
+    mediaTitle: string;
+    mediaArtist: string;
+    lastScreen: ScreenContextSnapshot | null;
+    reminders: TaskReminder[];
+    taskSummary: TaskHubSummary | null;
+    ackedReminderIds: Set<string>;
+    systemIdleSec: number;
+    hasSystemIdle: boolean;
+    userInputBurstAt: number;
+    handledRoutineActionIds: Set<string>;
+    // Física de arremesso com inércia & quique
+    throwState: ThrowPhysicsState | null;
+    lastThrowBounceSpeechAt: number;
+    // Motor de escalada de tela
+    climb: ClimbState | null;
+    climbFetching: boolean;
+    climbReqSeq: number;
+    climbStartedAt: number;
+    climbStartedActiveKey: string;
+    climbHashCheckAt: number;
+    climbHashCheckInFlight: boolean;
+    recentClimbedIds: string[];
+    // Diretor de rotina viva
+    routine: RoutineDirectorState;
+    routinePhaseSec: number;
+    routineProgress: number;
+    // Atenção / queda / tontura / drag
     attentionUntil: number;
     attentionCooldownUntil: number;
     dropWaitUntil: number;
@@ -520,15 +676,22 @@ export function PetOverlay() {
     shakeEnergy: number;
     peakShake: number;
     cursorScreen: { x: number; y: number; active: boolean; movedAt: number };
+    prevCursorX: number;
+    prevCursorY: number;
+    prevCursorAt: number;
+    cursorSpeedPxSec: number;
     studyTimer: StudyTimerState;
     lastInputShapeKey: string;
+    bubbleHeightPx: number;
     // Vida espontânea andando
     spontaneous: SpontaneousAction | null;
     lastSpontaneousKind: SpontaneousKind | null;
     nextSpontaneousAt: number;
-    // Conversas espontâneas
+    // Conversas espontâneas + perguntas interativas
     nextChatAt: number;
     lastChatLine: string;
+    nextPromptAt: number;
+    lastPromptCategory: InteractivePromptCategory | null;
     // Brincadeira de roubar o mouse
     mouseHoverAboveMs: number;
     mouseSteal: MouseStealState | null;
@@ -562,6 +725,11 @@ export function PetOverlay() {
     particles: [],
     hearts: [],
     lastResolvedOutfit: "casual",
+    autoOutfitOverride: null,
+    wardrobeSwapped: false,
+    wardrobeSparkleUntil: 0,
+    wardrobeSparkleStart: 0,
+    wardrobeSparkleOutfit: "casual",
     nullFrame: 0,
     nullFrameTimerMs: 0,
     skin: "vnz-auto",
@@ -569,6 +737,38 @@ export function PetOverlay() {
     serverStateChangedAt: performance.now(),
     walking: true,
     activity: "walk",
+    routineEnabled: true,
+    climbEnabled: true,
+    taskRemindersEnabled: true,
+    identity: { userName: "vnzinxz", petName: "Null Dot" },
+    activeApp: "",
+    activeTitle: "",
+    isFullscreen: false,
+    mediaPlaying: false,
+    mediaKind: "none" as MediaKind,
+    mediaTitle: "",
+    mediaArtist: "",
+    lastScreen: null,
+    reminders: [],
+    taskSummary: null,
+    ackedReminderIds: new Set<string>(),
+    systemIdleSec: 0,
+    hasSystemIdle: false,
+    userInputBurstAt: 0,
+    handledRoutineActionIds: new Set<string>(),
+    throwState: null,
+    lastThrowBounceSpeechAt: 0,
+    climb: null,
+    climbFetching: false,
+    climbReqSeq: 0,
+    climbStartedAt: 0,
+    climbStartedActiveKey: "",
+    climbHashCheckAt: 0,
+    climbHashCheckInFlight: false,
+    recentClimbedIds: [],
+    routine: createRoutineDirector(performance.now()),
+    routinePhaseSec: 0,
+    routineProgress: 0,
     attentionUntil: 0,
     attentionCooldownUntil: 0,
     dropWaitUntil: 0,
@@ -597,13 +797,20 @@ export function PetOverlay() {
     shakeEnergy: 0,
     peakShake: 0,
     cursorScreen: { x: 0, y: 0, active: false, movedAt: 0 },
+    prevCursorX: 0,
+    prevCursorY: 0,
+    prevCursorAt: 0,
+    cursorSpeedPxSec: 0,
     studyTimer: { running: false, startedAt: null, accumulatedMs: 0 },
     lastInputShapeKey: "",
+    bubbleHeightPx: 0,
     spontaneous: null,
     lastSpontaneousKind: null,
     nextSpontaneousAt: performance.now() + randRange(18000, 30000),
     nextChatAt: performance.now() + randRange(36000, 56000),
     lastChatLine: "",
+    nextPromptAt: performance.now() + randRange(75000, 125000),
+    lastPromptCategory: null,
     mouseHoverAboveMs: 0,
     mouseSteal: null,
     mouseStealCooldownUntil: 0,
@@ -615,6 +822,16 @@ export function PetOverlay() {
     pettingUntil: 0,
     pettingCooldownUntil: 0
   });
+
+  // Mede a altura real do balão (normal ou pergunta interativa com botões) para click-through preciso
+  useLayoutEffect(() => {
+    const el = bubbleBoxRef.current;
+    if (el && (bubble || activePrompt)) {
+      stateRef.current.bubbleHeightPx = el.offsetHeight;
+    } else {
+      stateRef.current.bubbleHeightPx = 0;
+    }
+  }, [bubble, activePrompt]);
 
   const spawnDust = (count: number, spreadVx: number, color = "rgba(215, 224, 240, 0.72)") => {
     const s = stateRef.current;
@@ -673,16 +890,317 @@ export function PetOverlay() {
     s.scaleVelY = 0;
   };
 
+  const resolveCurrentOutfit = (): OutfitKind => {
+    const s = stateRef.current;
+    if (s.skin === "vnz-digital") return "digital";
+    if (s.skin === "vnz-casual") return "casual";
+    if (s.autoOutfitOverride) return s.autoOutfitOverride;
+    const isWorkingMode =
+      s.activity === "pc" ||
+      (s.serverOverride === "running" || s.serverOverride === "review" || s.serverOverride === "waiting");
+    return isWorkingMode ? "digital" : "casual";
+  };
+
+  const abortClimbGracefully = (reason: ClimbAbortReason) => {
+    const s = stateRef.current;
+    if (!s.climb || s.climb.phase === "descend" || s.climb.phase === "done") return;
+    const awayDir: 1 | -1 = s.cursorScreen.x >= s.winX + CENTER_X ? -1 : 1;
+    s.climb = abortClimb(s.climb, reason, awayDir);
+    triggerSquash(0.92, 1.1);
+    if (reason !== "fullscreen" && reason !== "manual") {
+      const line = pickContextualLine({
+        context: "climb-abort",
+        userName: s.identity.userName,
+        petName: s.identity.petName,
+        lastLine: s.lastChatLine
+      });
+      s.lastChatLine = line;
+      showTempBubble(line, 2400);
+    }
+  };
+
+  const beginScreenClimb = (manual: boolean) => {
+    const s = stateRef.current;
+    // Escalada de tela é exclusiva do Mini-vnz1nxz (Null Signal permanece clássico)
+    if (s.skin === "null-signal") return;
+    if (s.climbFetching || s.climb !== null || s.dragging || s.throwState !== null) return;
+    if (!manual && (!s.climbEnabled || s.isFullscreen || s.activity !== "walk")) return;
+
+    s.climbFetching = true;
+    const reqId = ++s.climbReqSeq;
+    const disp = findDisplayForWalkX(s.displays, s.winX + WIN_W / 2, s.winY + WIN_H / 2);
+
+    void apiFetch<ScreenContextSnapshot>("/api/pet/sense-screen", {
+      method: "POST",
+      body: JSON.stringify({
+        force: manual,
+        excludeRect: { x: Math.round(s.winX), y: Math.round(s.winY), w: WIN_W, h: WIN_H },
+        monitorBounds: { x: Math.round(disp.x), y: Math.round(disp.y), w: Math.round(disp.width), h: Math.round(disp.height) },
+        maxPlatforms: 48
+      })
+    })
+      .then((snap) => {
+        s.climbFetching = false;
+        if (reqId !== s.climbReqSeq) return;
+        s.lastScreen = snap;
+        if (snap.activeApp) s.activeApp = snap.activeApp;
+        if (typeof snap.activeTitle === "string") s.activeTitle = snap.activeTitle;
+        s.isFullscreen = Boolean(snap.isFullscreen);
+        if (typeof snap.mediaPlaying === "boolean") s.mediaPlaying = snap.mediaPlaying;
+        if (typeof snap.mediaKind === "string") s.mediaKind = snap.mediaKind;
+        if (typeof snap.mediaTitle === "string") s.mediaTitle = snap.mediaTitle;
+        if (typeof snap.mediaArtist === "string") s.mediaArtist = snap.mediaArtist;
+
+        if (s.dragging || s.throwState !== null || s.activity !== "walk" || s.serverOverride !== "idle") {
+          s.routine = cancelRoutineAction(s.routine, performance.now(), 22_000);
+          return;
+        }
+        if (!manual && (snap.isFullscreen || !s.climbEnabled)) {
+          s.routine = cancelRoutineAction(s.routine, performance.now(), 28_000);
+          return;
+        }
+
+        let plan = pickClimbTarget(snap.platforms, {
+          displays: s.displays,
+          currentWinX: s.winX,
+          currentWinY: s.winY,
+          excludeIds: s.recentClimbedIds
+        });
+        if (!plan && s.recentClimbedIds.length > 0) {
+          plan = pickClimbTarget(snap.platforms, {
+            displays: s.displays,
+            currentWinX: s.winX,
+            currentWinY: s.winY
+          });
+        }
+
+        if (!plan) {
+          s.routine = cancelRoutineAction(s.routine, performance.now(), 22_000);
+          if (manual) {
+            showTempBubble("Não achei apoio livre pra escalar agora 👀", 2400);
+          }
+          return;
+        }
+
+        const now = performance.now();
+        s.routine = cancelRoutineAction(s.routine, now, 34_000);
+        s.attentionUntil = 0;
+        s.spontaneous = null;
+        s.returningToBar = false;
+        s.climb = createClimbState(plan, s.winX, s.winY, snap.screenHash);
+        s.climbStartedAt = now;
+        s.climbStartedActiveKey = isNullDotWindow(snap.activeApp, snap.activeTitle)
+          ? ""
+          : normalizeWindowKey(snap.activeApp, snap.activeTitle);
+        s.climbHashCheckAt = now;
+        s.climbHashCheckInFlight = false;
+        s.recentClimbedIds = [...s.recentClimbedIds.slice(-4), plan.target.id];
+
+        triggerSquash(0.94, 1.07);
+        const line = pickContextualLine({
+          context: "climb-inspect",
+          userName: s.identity.userName,
+          petName: s.identity.petName,
+          activeApp: snap.activeApp,
+          activeTitle: snap.activeTitle,
+          label: plan.target.label,
+          lastLine: s.lastChatLine
+        });
+        s.lastChatLine = line;
+        showTempBubble(line, 2400);
+      })
+      .catch(() => {
+        s.climbFetching = false;
+        s.routine = cancelRoutineAction(s.routine, performance.now(), 24_000);
+        if (manual) {
+          showTempBubble("Ops, não consegui enxergar a tela agora 😅", 2200);
+        }
+      });
+  };
+
+  const applyRoutineCommand = (
+    cmd: { type: string; targetOutfit?: OutfitKind },
+    opts?: { manual?: boolean; suppressBubble?: boolean }
+  ) => {
+    const s = stateRef.current;
+    const now = performance.now();
+    const say = (
+      context: Parameters<typeof pickContextualLine>[0]["context"],
+      extra?: Partial<Parameters<typeof pickContextualLine>[0]>,
+      ms = 2600
+    ) => {
+      if (opts?.suppressBubble) return;
+      const line = pickContextualLine({
+        context,
+        userName: s.identity.userName,
+        petName: s.identity.petName,
+        activeApp: s.activeApp,
+        activeTitle: s.activeTitle,
+        mediaTitle: s.mediaTitle,
+        lastLine: s.lastChatLine,
+        ...extra
+      });
+      s.lastChatLine = line;
+      showTempBubble(line, ms, { replacePrompt: Boolean(opts?.manual) });
+    };
+
+    switch (cmd.type) {
+      case "start-drink":
+        triggerSquash(1.06, 0.94);
+        say("drink", undefined, 2500);
+        break;
+      case "start-read":
+        triggerSquash(1.08, 0.92);
+        say("read", undefined, 2800);
+        break;
+      case "start-yawn":
+        triggerSquash(0.97, 1.04);
+        say("yawn", undefined, 2600);
+        break;
+      case "start-wardrobe": {
+        const target = cmd.targetOutfit ?? (resolveCurrentOutfit() === "digital" ? "casual" : "digital");
+        s.wardrobeSwapped = false;
+        s.wardrobeSparkleStart = now;
+        s.wardrobeSparkleUntil = now + 1050;
+        s.wardrobeSparkleOutfit = target;
+        triggerSquash(1.09, 0.91);
+        break;
+      }
+      case "start-music":
+        triggerSquash(1.07, 0.93);
+        say("music", undefined, 2800);
+        break;
+      case "start-biceps":
+        triggerSquash(1.1, 0.91);
+        say("biceps", undefined, 2800);
+        break;
+      case "start-pushup":
+        triggerSquash(1.14, 0.86);
+        spawnDust(5, 0);
+        say("pushup", undefined, 2800);
+        break;
+      case "start-watch-movie":
+        triggerSquash(1.09, 0.91);
+        // Em tela cheia, entra bem discreto (balão curtinho só uma vez, ou silêncio se não for manual)
+        say("watch-movie", undefined, s.isFullscreen ? 1900 : 2600);
+        break;
+      case "start-nap":
+        triggerSquash(1.06, 0.94);
+        say("nap", undefined, 2600);
+        break;
+      case "request-climb":
+        beginScreenClimb(Boolean(opts?.manual));
+        break;
+      case "end-action":
+        triggerSquash(1.05, 0.95);
+        break;
+    }
+  };
+
+  const handleManualRoutineTrigger = (action: PetManualRoutineTrigger, suppressBubble = false) => {
+    const s = stateRef.current;
+    const now = performance.now();
+
+    // Rotina viva/escalada são exclusivas do Mini-vnz1nxz (Digital/Casual): Null Signal fica no modo clássico
+    if (s.skin === "null-signal") {
+      if (!suppressBubble) {
+        showTempBubble("Isso é exclusivo do Mini-vnz1nxz! ✨", 2200, { replacePrompt: true });
+      }
+      return;
+    }
+
+    // Troca de roupa manual funciona em qualquer pose!
+    if (action === "wardrobe") {
+      const curOutfit = resolveCurrentOutfit();
+      const targetOutfit: OutfitKind = curOutfit === "digital" ? "casual" : "digital";
+      if (s.skin === "vnz-digital" || s.skin === "vnz-casual") {
+        const nextSkin: PetSkinId = targetOutfit === "digital" ? "vnz-digital" : "vnz-casual";
+        s.skin = nextSkin;
+        setPetSkin(nextSkin);
+        void apiFetch("/api/config", {
+          method: "PUT",
+          body: JSON.stringify({ petSkin: nextSkin })
+        }).catch(() => {});
+      } else if (s.skin === "vnz-auto") {
+        s.autoOutfitOverride = targetOutfit;
+      }
+      s.wardrobeSparkleStart = now;
+      s.wardrobeSparkleUntil = now + 1050;
+      s.wardrobeSparkleOutfit = targetOutfit;
+      spawnOutfitSpark(targetOutfit);
+      triggerSquash(1.12, 0.88);
+      if (!suppressBubble) {
+        const line = pickContextualLine({
+          context: "wardrobe",
+          userName: s.identity.userName,
+          petName: s.identity.petName,
+          outfit: targetOutfit,
+          lastLine: s.lastChatLine
+        });
+        s.lastChatLine = line;
+        showTempBubble(line, 2400, { replacePrompt: true });
+      }
+      return;
+    }
+
+    // Limpa interações concorrentes para responder imediatamente ao botão manual
+    if (s.mouseSteal?.carryActiveInMain) {
+      window.nullDot?.mouseCarry?.({ action: "stop" });
+    }
+    s.mouseSteal = null;
+    s.throwState = null;
+    s.climb = null;
+    s.climbFetching = false;
+    s.climbReqSeq += 1;
+    s.spontaneous = null;
+    s.attentionUntil = 0;
+    s.dropWaitUntil = 0;
+    s.returningToBar = false;
+    s.dizzyUntil = 0;
+    s.recoverUntil = 0;
+
+    // Se estava em atividade fixa (ex.: PC), volta para walk para executar a ação na barra
+    if (s.activity !== "walk") {
+      s.activity = "walk";
+      const disp = findDisplayForWalkX(s.displays, s.winX + WIN_W / 2, s.winY + WIN_H / 2);
+      s.winY = disp.y + disp.height - WIN_H;
+      void apiFetch("/api/pet/activity", {
+        method: "POST",
+        body: JSON.stringify({ activity: "walk" })
+      }).catch(() => {});
+    } else {
+      const disp = findDisplayForWalkX(s.displays, s.winX + WIN_W / 2, s.winY + WIN_H / 2);
+      const groundY = disp.y + disp.height - WIN_H;
+      if (Math.abs(s.winY - groundY) > 8 && action !== "climb") {
+        s.winY = groundY;
+      }
+    }
+
+    const res = triggerRoutineAction(s.routine, action, now, resolveCurrentOutfit());
+    s.routine = res.state;
+    s.routinePhaseSec = 0;
+    s.routineProgress = 0;
+    applyRoutineCommand(res.command, { manual: true, suppressBubble });
+  };
+
   const applyActivity = (next: PetActivity, opts?: { announce?: boolean; syncServer?: boolean }) => {
     const s = stateRef.current;
     const changed = s.activity !== next;
     s.activity = next;
+    if (changed && s.skin === "vnz-auto") {
+      s.autoOutfitOverride = null;
+    }
     s.attentionUntil = 0;
     s.dropWaitUntil = 0;
     s.dizzyUntil = 0;
     s.recoverUntil = 0;
     s.pendingDizzyMs = 0;
     s.spontaneous = null;
+    s.throwState = null;
+    s.climb = null;
+    s.climbFetching = false;
+    s.climbReqSeq += 1;
+    s.routine = cancelRoutineAction(s.routine, performance.now(), 26_000);
     if (s.mouseSteal?.carryActiveInMain) {
       window.nullDot?.mouseCarry?.({ action: "stop" });
     }
@@ -703,7 +1221,7 @@ export function PetOverlay() {
     if (changed) {
       triggerSquash(1.13, 0.87);
       if (opts?.announce !== false) {
-        showTempBubble(ACTIVITY_BUBBLES[next], 2200);
+        showTempBubble(ACTIVITY_BUBBLES[next], 2200, { replacePrompt: true });
       }
     }
 
@@ -712,6 +1230,93 @@ export function PetOverlay() {
         method: "POST",
         body: JSON.stringify({ activity: next })
       }).catch(() => {});
+    }
+  };
+
+  const handlePromptOptionClick = (prompt: InteractivePrompt, opt: InteractivePromptOption) => {
+    const s = stateRef.current;
+    const now = performance.now();
+    clearPromptSynced();
+    s.nextPromptAt = now + randRange(95_000, 155_000);
+
+    // Persiste ack/snooze apenas na memória do Null Dot (NUNCA altera taskhub.db!)
+    const ackId = opt.ackReminderId ?? (opt.ackAction ? prompt.reminderId : undefined);
+    if (ackId && opt.ackAction) {
+      s.ackedReminderIds.add(ackId);
+      if (opt.ackAction === "done") {
+        s.reminders = s.reminders.filter((r) => r.id !== ackId);
+      }
+      const ackBody: PetReminderAckRequest = {
+        id: ackId,
+        action: opt.ackAction,
+        ...(opt.ackAction === "snooze" ? { snoozeMin: 45 } : {})
+      };
+      void apiFetch("/api/pet/reminder-ack", {
+        method: "POST",
+        body: JSON.stringify(ackBody)
+      }).catch(() => {});
+    }
+
+    // Reação física expressiva do personagem conforme a resposta clicada!
+    switch (opt.reaction) {
+      case "celebrate":
+        triggerSquash(0.88, 1.14);
+        spawnPetHearts(4);
+        spawnDust(6, 0, "rgba(34, 211, 238, 0.78)");
+        if (s.activity === "walk" && !s.climb && !s.throwState && s.routine.active === "none") {
+          s.spontaneous = { kind: "hop", startedAt: now, until: now + 1800, peakTriggered: false };
+        }
+        break;
+      case "encourage":
+        triggerSquash(1.1, 0.9);
+        spawnDust(4, 0, "rgba(250, 204, 21, 0.75)");
+        if (s.activity === "walk" && !s.climb && !s.throwState && s.routine.active === "none") {
+          s.spontaneous = { kind: "wave", startedAt: now, until: now + 2100, peakTriggered: false };
+        }
+        break;
+      case "laugh":
+        triggerSquash(1.08, 0.92);
+        spawnPetHearts(2);
+        s.pettingUntil = Math.max(s.pettingUntil, now + 1500);
+        break;
+      case "start-climb":
+        handleManualRoutineTrigger("climb", true);
+        break;
+      case "start-drink":
+        handleManualRoutineTrigger("drink", true);
+        break;
+      case "start-biceps":
+        handleManualRoutineTrigger("biceps", true);
+        break;
+      case "start-pushup":
+        handleManualRoutineTrigger("pushup", true);
+        break;
+      case "start-music":
+        handleManualRoutineTrigger("music", true);
+        break;
+      case "start-study":
+        applyActivity("study", { announce: false, syncServer: true });
+        void apiFetch<{ studyTimer: StudyTimerState }>("/api/pet/study", {
+          method: "POST",
+          body: JSON.stringify({ action: "start" })
+        })
+          .then((res) => {
+            if (res.studyTimer) s.studyTimer = res.studyTimer;
+          })
+          .catch(() => {});
+        break;
+      case "open-panel":
+        triggerSquash(1.07, 0.93);
+        window.nullDot?.openPanel();
+        break;
+      case "snooze":
+      case "dismiss":
+        triggerSquash(1.04, 0.96);
+        break;
+    }
+
+    if (opt.replyText) {
+      showTempBubble(opt.replyText, 2900, { replacePrompt: true });
     }
   };
 
@@ -732,7 +1337,28 @@ export function PetOverlay() {
   }, [walkingEnabled]);
 
   useEffect(() => {
-    stateRef.current.skin = petSkin;
+    const s = stateRef.current;
+    s.skin = petSkin;
+    if (petSkin !== "vnz-auto") {
+      s.autoOutfitOverride = null;
+    }
+    if (petSkin === "null-signal") {
+      // Volta ao comportamento clássico: encerra rotina viva, escalada e efeitos novos imediatamente
+      const now = performance.now();
+      if (s.routine.active !== "none") {
+        s.routine = cancelRoutineAction(s.routine, now, 30_000);
+      }
+      s.wardrobeSparkleUntil = 0;
+      s.climbFetching = false;
+      s.climbReqSeq += 1;
+      if (s.climb) {
+        s.climb = null;
+        if (s.activity === "walk") {
+          s.returningToBar = true;
+          s.fallVy = 80;
+        }
+      }
+    }
   }, [petSkin]);
 
   useEffect(() => {
@@ -765,15 +1391,26 @@ export function PetOverlay() {
     }
 
     apiFetch<{
-      config: { petWalking?: boolean; petSkin?: PetSkinId; petActivity?: PetActivity };
+      config: PetConfigPayload;
       pet?: { state: AnimState; bubble?: string };
+      petIdentity?: PetIdentity;
       studyTimer?: StudyTimerState;
     }>("/api/health")
       .then((h) => {
+        const s = stateRef.current;
         if (typeof h.config?.petWalking === "boolean") setWalkingEnabled(h.config.petWalking);
         if (h.config?.petSkin) setPetSkin(h.config.petSkin);
+        if (typeof h.config?.petRoutineEnabled === "boolean") s.routineEnabled = h.config.petRoutineEnabled;
+        if (typeof h.config?.petClimbEnabled === "boolean") s.climbEnabled = h.config.petClimbEnabled;
+        if (typeof h.config?.petTaskReminders === "boolean") s.taskRemindersEnabled = h.config.petTaskReminders;
+        if (h.petIdentity?.userName) {
+          s.identity = {
+            userName: h.petIdentity.userName,
+            petName: h.petIdentity.petName || "Null Dot"
+          };
+        }
         if (h.studyTimer) {
-          stateRef.current.studyTimer = h.studyTimer;
+          s.studyTimer = h.studyTimer;
         }
         if (isValidActivity(h.config?.petActivity)) {
           applyActivity(h.config.petActivity, { announce: false });
@@ -785,15 +1422,49 @@ export function PetOverlay() {
       })
       .catch(() => {});
 
+    apiFetch<PetContextResponse>("/api/pet/context")
+      .then((ctx) => {
+        const s = stateRef.current;
+        if (ctx.identity?.userName) s.identity = ctx.identity;
+        if (ctx.activeApp) s.activeApp = ctx.activeApp;
+        if (typeof ctx.activeTitle === "string") s.activeTitle = ctx.activeTitle;
+        s.isFullscreen = Boolean(ctx.isFullscreen);
+        s.mediaPlaying = Boolean(ctx.mediaPlaying);
+        s.mediaKind = ctx.mediaKind ?? (ctx.mediaPlaying ? "music" : "none");
+        s.mediaTitle = ctx.mediaTitle ?? "";
+        s.mediaArtist = ctx.mediaArtist ?? "";
+        if (ctx.lastScreen) s.lastScreen = ctx.lastScreen;
+        if (Array.isArray(ctx.reminders)) s.reminders = ctx.reminders;
+        if (ctx.summary) s.taskSummary = ctx.summary;
+        if (Array.isArray(ctx.ackedIds)) {
+          s.ackedReminderIds = new Set(ctx.ackedIds);
+        }
+      })
+      .catch(() => {});
+
     const unsubDisplays = window.nullDot?.onDisplaysChanged((displays) => {
       stateRef.current.displays = displays;
     });
 
+    const recordRoutineActionId = (id?: string): boolean => {
+      if (!id) return true;
+      const set = stateRef.current.handledRoutineActionIds;
+      if (set.has(id)) return false;
+      set.add(id);
+      if (set.size > 40) {
+        const oldest = set.values().next().value;
+        if (oldest) set.delete(oldest);
+      }
+      return true;
+    };
+
     const unsubWs = connectWs((evt) => {
+      const s = stateRef.current;
       if (evt.type === "pet:state") {
         const p = evt.payload as { state: AnimState; bubble?: string };
         setServerState(p.state);
         if (p.bubble) {
+          clearPromptSynced();
           setBubbleSynced(p.bubble);
         } else if (p.state === "idle") {
           setBubbleSynced("");
@@ -801,7 +1472,7 @@ export function PetOverlay() {
       } else if (evt.type === "pet:study") {
         const p = evt.payload as StudyTimerState;
         if (p && typeof p.running === "boolean") {
-          stateRef.current.studyTimer = p;
+          s.studyTimer = p;
         }
       } else if (evt.type === "pet:activity") {
         const p = evt.payload as { activity?: unknown };
@@ -809,8 +1480,23 @@ export function PetOverlay() {
           applyActivity(p.activity, { announce: true });
         }
       } else if (evt.type === "pet:config") {
-        const p = evt.payload as { petWalking?: boolean; petSkin?: PetSkinId; petActivity?: PetActivity };
+        const p = evt.payload as PetConfigPayload;
         if (typeof p.petWalking === "boolean") setWalkingEnabled(p.petWalking);
+        if (typeof p.petRoutineEnabled === "boolean") {
+          s.routineEnabled = p.petRoutineEnabled;
+          if (!p.petRoutineEnabled && s.routine.active !== "none" && !s.routine.manualOverride) {
+            s.routine = cancelRoutineAction(s.routine, performance.now(), 25_000);
+          }
+        }
+        if (typeof p.petClimbEnabled === "boolean") {
+          s.climbEnabled = p.petClimbEnabled;
+          if (!p.petClimbEnabled && s.climb) {
+            abortClimbGracefully("manual");
+          }
+        }
+        if (typeof p.petTaskReminders === "boolean") {
+          s.taskRemindersEnabled = p.petTaskReminders;
+        }
         if (isValidActivity(p.petActivity)) {
           applyActivity(p.petActivity, { announce: true });
         }
@@ -824,24 +1510,133 @@ export function PetOverlay() {
                 ? "Modo Casual!"
                 : p.petSkin === "vnz-auto"
                   ? "Roupa Automática!"
-                  : "Skin Null Signal!"
+                  : "Skin Null Signal!",
+            2200,
+            { replacePrompt: true }
           );
         }
       } else if (evt.type === "pet:assets-synced") {
         setAssetVersion(Date.now());
-        showTempBubble("Atlas atualizado!");
+        showTempBubble("Atlas atualizado!", 2200, { replacePrompt: true });
+      } else if (evt.type === "pet:screen") {
+        const p = evt.payload as PetScreenEventPayload;
+        if (!p) return;
+        if (typeof p.activeApp === "string") s.activeApp = p.activeApp;
+        if (typeof p.activeTitle === "string") s.activeTitle = p.activeTitle;
+        if (typeof p.isFullscreen === "boolean") s.isFullscreen = p.isFullscreen;
+        if (typeof p.mediaPlaying === "boolean") s.mediaPlaying = p.mediaPlaying;
+        if (typeof p.mediaKind === "string") s.mediaKind = p.mediaKind;
+        else if (typeof p.mediaPlaying === "boolean" && !p.mediaPlaying) s.mediaKind = "none";
+        if (typeof p.mediaTitle === "string") s.mediaTitle = p.mediaTitle;
+        if (typeof p.mediaArtist === "string") s.mediaArtist = p.mediaArtist;
+
+        if (p.mode === "snapshot") {
+          s.lastScreen = p;
+        }
+
+        // Segurança UX crítica: se o usuário mudou de janela/aba, entrou em tela cheia ou deu play em filme durante a escalada, desce já!
+        // (títulos são normalizados p/ ignorar contadores dinâmicos tipo "976 MB" / "(3)" e o próprio Null Dot)
+        if (s.climb && s.climb.phase !== "descend" && s.climb.phase !== "done") {
+          if (s.isFullscreen || s.mediaKind === "movie" || s.mediaKind === "video") {
+            abortClimbGracefully("fullscreen");
+          } else if (!s.climbStartedActiveKey && !isNullDotWindow(s.activeApp, s.activeTitle) && s.activeApp) {
+            // Escalada começou com o próprio Null Dot focado: adota a 1ª janela real como referência
+            s.climbStartedActiveKey = normalizeWindowKey(s.activeApp, s.activeTitle);
+          } else if (
+            s.climbStartedActiveKey &&
+            s.activeApp &&
+            !isNullDotWindow(s.activeApp, s.activeTitle) &&
+            normalizeWindowKey(s.activeApp, s.activeTitle) !== s.climbStartedActiveKey
+          ) {
+            abortClimbGracefully("page-changed");
+          }
+        }
+      } else if (evt.type === "pet:reminder") {
+        const p = evt.payload as PetReminderEventPayload;
+        if (!p) return;
+        if (Array.isArray(p.reminders)) s.reminders = p.reminders;
+        if (p.summary) s.taskSummary = p.summary;
+
+        const canShowReminder =
+          s.taskRemindersEnabled &&
+          !s.isFullscreen &&
+          !s.dragging &&
+          !s.throwState &&
+          s.serverOverride === "idle" &&
+          !s.mouseSteal &&
+          s.routine.active !== "watch-movie" &&
+          s.routine.active !== "nap" &&
+          s.activity !== "bed" &&
+          s.activity !== "prayer" &&
+          s.activity !== "devotional" &&
+          !promptRef.current;
+
+        if (canShowReminder) {
+          const orderedReminders = p.reminder
+            ? [p.reminder, ...(p.reminders ?? []).filter((r) => r.id !== p.reminder.id)]
+            : p.reminders ?? [];
+          const prompt = buildTaskHubReminderPrompt({
+            userName: s.identity.userName,
+            petName: s.identity.petName,
+            reminders: orderedReminders,
+            summary: p.summary,
+            ackedIds: s.ackedReminderIds
+          });
+          if (prompt) {
+            s.lastPromptCategory = prompt.category;
+            s.nextPromptAt = performance.now() + randRange(120_000, 180_000);
+            triggerSquash(1.07, 0.93);
+            showInteractivePrompt(prompt);
+          }
+        }
+      } else if (evt.type === "pet:routine-action") {
+        const p = evt.payload as PetRoutineActionPayload;
+        if (!p || !isValidRoutineTrigger(p.action)) return;
+        if (!recordRoutineActionId(p.id)) return;
+        handleManualRoutineTrigger(p.action);
       }
     });
 
     const unsubCursor = window.nullDot?.onCursorScreenPoint((pt) => {
       const s = stateRef.current;
+      const nowPerf = performance.now();
       const movedAt =
         typeof pt.movedAt === "number" && pt.movedAt > 0
           ? pt.movedAt
           : pt.x !== s.cursorScreen.x || pt.y !== s.cursorScreen.y
             ? Date.now()
             : s.cursorScreen.movedAt;
+
+      if (s.prevCursorAt > 0) {
+        const dtMs = Math.max(8, nowPerf - s.prevCursorAt);
+        const speed = (Math.hypot(pt.x - s.prevCursorX, pt.y - s.prevCursorY) / dtMs) * 1000;
+        s.cursorSpeedPxSec = s.cursorSpeedPxSec * 0.45 + speed * 0.55;
+      }
+      s.prevCursorX = pt.x;
+      s.prevCursorY = pt.y;
+      s.prevCursorAt = nowPerf;
       s.cursorScreen = { x: pt.x, y: pt.y, active: true, movedAt };
+
+      if (typeof pt.idleSec === "number" && Number.isFinite(pt.idleSec)) {
+        const nextIdle = Math.max(0, pt.idleSec);
+        if (s.systemIdleSec >= 2 && nextIdle === 0) {
+          s.userInputBurstAt = nowPerf;
+        }
+        s.systemIdleSec = nextIdle;
+        s.hasSystemIdle = true;
+      }
+    });
+
+    const unsubUserIdle = window.nullDot?.onUserIdle?.((info) => {
+      const s = stateRef.current;
+      if (typeof info?.idleSec === "number" && Number.isFinite(info.idleSec)) {
+        const nextIdle = Math.max(0, info.idleSec);
+        if (s.systemIdleSec >= 2 && nextIdle === 0) {
+          s.userInputBurstAt = performance.now();
+        }
+        s.systemIdleSec = nextIdle;
+        s.hasSystemIdle = true;
+      }
     });
 
     const unsubMouseEscaped = window.nullDot?.onMouseEscaped?.(() => {
@@ -857,26 +1652,36 @@ export function PetOverlay() {
       triggerSquash(1.18, 0.84);
       spawnDust(6, -ms.carryDir * 34);
       const line = MOUSE_STEAL_ESCAPE_LINES[Math.floor(Math.random() * MOUSE_STEAL_ESCAPE_LINES.length)];
-      showTempBubble(line, 2200);
+      showTempBubble(line, 2200, { replacePrompt: true });
     });
 
     const unsubCmd = window.nullDot?.onPetCommand((rawCmd) => {
-      const cmd = rawCmd as { type: string; activity?: PetActivity; totalMs?: number };
+      const cmd = rawCmd as {
+        type: string;
+        activity?: PetActivity;
+        action?: ApiRoutineAction;
+        id?: string;
+        totalMs?: number;
+      };
       const s = stateRef.current;
       if (cmd.type === "study-stopped") {
         const totalSec = Math.floor((cmd.totalMs ?? 0) / 1000);
         applyActivity("walk", { announce: false, syncServer: false });
         triggerSquash(1.16, 0.84);
         spawnDust(6, 0, "rgba(34, 211, 238, 0.75)");
-        showTempBubble(`Mandou bem! ${formatStudySummary(totalSec)} de foco! 🔥`, 4500);
+        showTempBubble(`Mandou bem, ${s.identity.userName}! ${formatStudySummary(totalSec)} de foco! 🔥`, 4500, {
+          replacePrompt: true
+        });
       } else if (cmd.type === "set-activity" && isValidActivity(cmd.activity)) {
-        // Tray/Menu já persistem config e fazem broadcast pet:activity no backend
         applyActivity(cmd.activity, { announce: true, syncServer: false });
       } else if (cmd.type === "toggle-seat" || cmd.type === "toggle-walk") {
         applyActivity(s.activity === "walk" ? "pc" : "walk", { announce: true, syncServer: true });
       } else if (cmd.type === "return-bar") {
         applyActivity("walk", { announce: true, syncServer: true });
         s.returningToBar = true;
+      } else if (cmd.type === "routine-action" && isValidRoutineTrigger(cmd.action)) {
+        if (!recordRoutineActionId(cmd.id)) return;
+        handleManualRoutineTrigger(cmd.action);
       }
     });
 
@@ -887,10 +1692,12 @@ export function PetOverlay() {
       unsubDisplays?.();
       unsubWs();
       unsubCursor?.();
+      unsubUserIdle?.();
       unsubMouseEscaped?.();
       unsubCmd?.();
       if (clickTimerRef.current) window.clearTimeout(clickTimerRef.current);
       if (localBubbleTimerRef.current) window.clearTimeout(localBubbleTimerRef.current);
+      if (promptTimerRef.current) window.clearTimeout(promptTimerRef.current);
     };
   }, []);
 
@@ -899,10 +1706,14 @@ export function PetOverlay() {
     const imgs = {
       digitalMov: new Image(),
       casualMov: new Image(),
+      digitalRotina: new Image(),
+      casualRotina: new Image(),
       nullSheet: new Image()
     };
     imgs.digitalMov.src = `${MOV_OUTFIT_META.digital.url}${q}`;
     imgs.casualMov.src = `${MOV_OUTFIT_META.casual.url}${q}`;
+    imgs.digitalRotina.src = `${ROUTINE_ATLAS.urls.digital}${q}`;
+    imgs.casualRotina.src = `${ROUTINE_ATLAS.urls.casual}${q}`;
     imgs.nullSheet.src = `./assets/null-signal-spritesheet.webp`;
 
     let rafId = 0;
@@ -936,7 +1747,12 @@ export function PetOverlay() {
           s.shakeEnergy = Math.max(0, s.shakeEnergy - dtSec * 45);
         }
 
-        // Vetor do cursor em relação ao rosto do personagem (para o olhar 81-quadros 9x9 + roubar mouse!)
+        // Decai velocidade medida do cursor quando para de mexer
+        if (now - s.prevCursorAt > 90) {
+          s.cursorSpeedPxSec *= Math.pow(0.04, dtSec);
+        }
+
+        // Vetor do cursor em relação ao rosto do personagem (olhar 9x9 vivo + roubar mouse + segurança escalada)
         const faceScreenX = s.winX + CENTER_X + (s.activity === "study" ? -22 : 0);
         const faceScreenY = s.winY + FLOOR_Y - 54;
         const curDx = s.cursorScreen.x - faceScreenX;
@@ -944,13 +1760,151 @@ export function PetOverlay() {
         const curDist = Math.hypot(curDx, curDy);
         const nowWall = Date.now();
         const cursorIdleMs = s.cursorScreen.active ? Math.max(0, nowWall - s.cursorScreen.movedAt) : 0;
+        const cursorStationarySec = cursorIdleMs / 1000;
+        const effectiveIdleSec = s.hasSystemIdle ? s.systemIdleSec : cursorStationarySec;
         const cursorMovedRecently = s.cursorScreen.active && cursorIdleMs < 450;
+        const cursorActiveForGaze = s.cursorScreen.active && (cursorIdleMs < 5500 || curDist < 380);
         const cursorNearPet =
           s.cursorScreen.active && Math.abs(curDx) <= 145 && curDy >= -135 && curDy <= 65;
 
-        // Desperta atenção por proximidade global quando o usuário move o mouse perto
+        // Segurança UX durante escalada: cursor passando rápido em cima dele OU atividade súbita (scroll/teclado)
+        if (s.climb && s.climb.phase !== "descend" && s.climb.phase !== "done") {
+          if (s.isFullscreen) {
+            abortClimbGracefully("fullscreen");
+          } else if (now - s.climbStartedAt > 750 && curDist < 68 && s.cursorSpeedPxSec > 320 && cursorMovedRecently) {
+            abortClimbGracefully("cursor-near");
+          } else if (
+            !s.climbHashCheckInFlight &&
+            now - s.climbHashCheckAt > 4200 &&
+            (s.climb.phase === "walk-word" || s.climb.phase === "ledge-sit") &&
+            s.hasSystemIdle &&
+            s.userInputBurstAt > s.climbHashCheckAt
+          ) {
+            // Usuário rolou a página ou interagiu no teclado: verifica leve se a tela mudou (sem loop frenético!)
+            s.climbHashCheckAt = now;
+            s.climbHashCheckInFlight = true;
+            const checkDisp = findDisplayForWalkX(s.displays, s.winX + WIN_W / 2, s.winY + WIN_H / 2);
+            void apiFetch<ScreenContextSnapshot>("/api/pet/sense-screen", {
+              method: "POST",
+              body: JSON.stringify({
+                force: true,
+                excludeRect: { x: Math.round(s.winX), y: Math.round(s.winY), w: WIN_W, h: WIN_H },
+                monitorBounds: {
+                  x: Math.round(checkDisp.x),
+                  y: Math.round(checkDisp.y),
+                  w: Math.round(checkDisp.width),
+                  h: Math.round(checkDisp.height)
+                },
+                maxPlatforms: 24
+              })
+            })
+              .then((snap) => {
+                s.climbHashCheckInFlight = false;
+                s.lastScreen = snap;
+                if (snap.isFullscreen) {
+                  abortClimbGracefully("fullscreen");
+                }
+              })
+              .catch(() => {
+                s.climbHashCheckInFlight = false;
+              });
+          }
+        }
+
+        // Resolve roupa ativa (Automático: Digital no PC/trabalhando; ou alternância orgânica da rotina!)
+        const isWorkingMode =
+          s.activity === "pc" ||
+          (s.serverOverride !== "idle" &&
+            (s.serverOverride === "running" || s.serverOverride === "review" || s.serverOverride === "waiting"));
+        const resolvedOutfit: OutfitKind =
+          s.skin === "vnz-digital"
+            ? "digital"
+            : s.skin === "vnz-casual"
+              ? "casual"
+              : s.autoOutfitOverride ?? (isWorkingMode ? "digital" : "casual");
+
+        if (s.skin !== "null-signal" && resolvedOutfit !== s.lastResolvedOutfit) {
+          s.lastResolvedOutfit = resolvedOutfit;
+          spawnOutfitSpark(resolvedOutfit);
+          triggerSquash(1.11, 0.9);
+        }
+
+        // Avança o Diretor de Rotina Viva (água, leitura, música, bíceps, flexão, troca de roupa, escalada, bocejo)
+        // — exclusivo do Mini-vnz1nxz: com Null Signal a rotina fica permanentemente bloqueada (modo clássico)
+        const routineBlockedByBusy =
+          s.skin === "null-signal" ||
+          s.dragging ||
+          s.throwState !== null ||
+          s.climb !== null ||
+          s.serverOverride !== "idle" ||
+          s.mouseSteal !== null ||
+          now < s.pettingUntil ||
+          now < s.dizzyUntil ||
+          now < s.recoverUntil ||
+          s.returningToBar;
+
+        const canStartNewRoutine =
+          s.routineEnabled &&
+          !s.climbFetching &&
+          !promptRef.current &&
+          now >= s.attentionUntil &&
+          s.spontaneous === null;
+
+        const routineRes = stepRoutineDirector(s.routine, {
+          nowMs: now,
+          routineEnabled: canStartNewRoutine,
+          climbEnabled: s.climbEnabled,
+          isFullscreen: s.isFullscreen,
+          manualActivity: s.activity,
+          isBusy: routineBlockedByBusy,
+          idleSec: effectiveIdleSec,
+          cursorStationarySec,
+          canAutoWardrobe: s.skin === "vnz-auto",
+          currentOutfit: resolvedOutfit,
+          mediaPlaying: s.mediaPlaying,
+          mediaKind: s.mediaKind
+        });
+        s.routine = routineRes.state;
+        s.routinePhaseSec = routineRes.phaseSec;
+        s.routineProgress = routineRes.progress;
+
+        for (const cmd of routineRes.commands) {
+          applyRoutineCommand(cmd, { manual: false });
+        }
+
+        // No ponto médio da troca automática de roupa (`wardrobe`), aplica o novo outfit com sparkle!
+        if (
+          s.routine.active === "wardrobe" &&
+          !s.wardrobeSwapped &&
+          s.routineProgress >= 0.48
+        ) {
+          s.wardrobeSwapped = true;
+          const nextOutfit = s.routine.wardrobeTargetOutfit ?? (resolvedOutfit === "digital" ? "casual" : "digital");
+          if (s.skin === "vnz-auto") {
+            s.autoOutfitOverride = nextOutfit;
+          }
+          spawnOutfitSpark(nextOutfit);
+          triggerSquash(0.9, 1.12);
+          const line = pickContextualLine({
+            context: "wardrobe",
+            userName: s.identity.userName,
+            petName: s.identity.petName,
+            outfit: nextOutfit,
+            lastLine: s.lastChatLine
+          });
+          s.lastChatLine = line;
+          showTempBubble(line, 2400);
+        }
+
+        const activeRoutineVisual: Exclude<RoutineActiveKind, "none" | "climb-request"> | null =
+          s.routine.active !== "none" && s.routine.active !== "climb-request" ? s.routine.active : null;
+
+        // Desperta atenção por proximidade global quando o usuário move o mouse perto (sem interromper rotina ativa)
         if (
           !s.dragging &&
+          !s.throwState &&
+          !s.climb &&
+          !activeRoutineVisual &&
           s.activity === "walk" &&
           s.serverOverride === "idle" &&
           !s.mouseSteal &&
@@ -966,7 +1920,6 @@ export function PetOverlay() {
             s.spontaneous = null;
             triggerSquash(1.05, 0.95);
           } else if (now < s.attentionUntil && cursorNearPet) {
-            // Mantém a atenção viva enquanto o mouse estiver por perto
             s.attentionUntil = Math.max(s.attentionUntil, now + 1500);
           }
         }
@@ -974,6 +1927,7 @@ export function PetOverlay() {
         let highMode:
           | "dragging"
           | "server"
+          | "throwing"
           | "mouse-steal"
           | "petting"
           | "dizzy"
@@ -983,6 +1937,16 @@ export function PetOverlay() {
           | "prayer"
           | "bed"
           | "study"
+          | "climb"
+          | "drink"
+          | "read"
+          | "yawn"
+          | "wardrobe"
+          | "music"
+          | "biceps"
+          | "pushup"
+          | "watch-movie"
+          | "nap"
           | "attention"
           | "spontaneous"
           | "drop-pause"
@@ -992,11 +1956,14 @@ export function PetOverlay() {
 
         if (s.dragging) highMode = "dragging";
         else if (s.serverOverride !== "idle") highMode = "server";
+        else if (s.throwState !== null && s.throwState.active) highMode = "throwing";
         else if (s.mouseSteal !== null) highMode = "mouse-steal";
         else if (now < s.pettingUntil) highMode = "petting";
         else if (now < s.dizzyUntil) highMode = "dizzy";
         else if (now < s.recoverUntil) highMode = "recover";
         else if (s.activity !== "walk") highMode = s.activity;
+        else if (s.climb !== null) highMode = "climb";
+        else if (activeRoutineVisual !== null) highMode = activeRoutineVisual;
         else if (now < s.attentionUntil) highMode = "attention";
         else {
           if (s.attentionUntil > 0 && now >= s.attentionUntil) {
@@ -1023,11 +1990,12 @@ export function PetOverlay() {
         if (
           s.activity === "walk" &&
           (highMode === "walking" || highMode === "attention" || highMode === "idle") &&
+          !s.isFullscreen &&
+          !promptRef.current &&
           cursorNearPet &&
           cursorIdleMs >= 850 &&
           now >= s.mouseStealCooldownUntil
         ) {
-          // Se veio andando e esbarrou num mouse já parado, nota mais rápido!
           const gainFactor = highMode === "walking" ? 2.4 : 1.0;
           s.mouseHoverAboveMs += dt * gainFactor;
           if (s.mouseHoverAboveMs >= 1150) {
@@ -1063,53 +2031,218 @@ export function PetOverlay() {
           s.mouseHoverAboveMs = Math.max(0, s.mouseHoverAboveMs - dt * 2.5);
         }
 
-        // Conversas espontâneas simpáticas com o vnzinxz (a cada 40-70s sem exagerar)
+        // Perguntas interativas periódicas (TaskHub conversacional + rotina de água/treino/estudo/escalada/música)
+        if (
+          now >= s.nextPromptAt &&
+          !bubbleRef.current &&
+          !promptRef.current &&
+          !s.isFullscreen &&
+          (highMode === "walking" || highMode === "idle" || highMode === "pc" || highMode === "attention")
+        ) {
+          // Null Signal (clássico): só lembretes do TaskHub, sem perguntas que disparam rotina/escalada
+          const prompt: InteractivePrompt | null =
+            s.skin === "null-signal"
+              ? s.taskRemindersEnabled
+                ? buildTaskHubReminderPrompt({
+                    userName: s.identity.userName,
+                    petName: s.identity.petName,
+                    reminders: s.reminders,
+                    summary: s.taskSummary,
+                    ackedIds: s.ackedReminderIds
+                  })
+                : null
+              : pickInteractivePrompt({
+                  userName: s.identity.userName,
+                  petName: s.identity.petName,
+                  reminders: s.reminders,
+                  summary: s.taskSummary,
+                  ackedReminderIds: s.ackedReminderIds,
+                  taskRemindersEnabled: s.taskRemindersEnabled,
+                  climbEnabled: s.climbEnabled,
+                  mediaPlaying: s.mediaPlaying,
+                  mediaTitle: s.mediaTitle,
+                  lastCategory: s.lastPromptCategory
+                });
+          s.nextPromptAt = now + randRange(105_000, 165_000);
+          if (prompt) {
+            s.lastPromptCategory = prompt.category;
+            s.nextChatAt = Math.max(s.nextChatAt, now + 38_000);
+            triggerSquash(1.06, 0.94);
+            showInteractivePrompt(prompt);
+          }
+        }
+
+        // Conversas espontâneas contextuais (usa userName/petName reais + comentários curtos sobre o app ativo!)
         if (
           now >= s.nextChatAt &&
           !bubbleRef.current &&
+          !promptRef.current &&
+          !s.isFullscreen &&
           highMode !== "dragging" &&
+          highMode !== "throwing" &&
           highMode !== "server" &&
           highMode !== "mouse-steal" &&
           highMode !== "dizzy" &&
-          highMode !== "falling"
+          highMode !== "falling" &&
+          highMode !== "climb"
         ) {
-          const pool = CHAT_LINES[s.activity] ?? CHAT_LINES.walk;
-          const candidates = pool.filter((line) => line !== s.lastChatLine);
-          const picked = candidates[Math.floor(Math.random() * candidates.length)] ?? pool[0];
-          s.lastChatLine = picked;
-          showTempBubble(picked, 3600);
-          s.nextChatAt = now + randRange(40000, 70000);
+          const hasAppInfo = Boolean(s.activeApp && !s.activeApp.toLowerCase().includes("null"));
+          const useAppComment =
+            hasAppInfo && (s.activity === "walk" || s.activity === "pc") && Math.random() < 0.36;
+          const line = pickContextualLine({
+            context: useAppComment ? "app-comment" : s.activity,
+            userName: s.identity.userName,
+            petName: s.identity.petName,
+            activeApp: s.activeApp,
+            activeTitle: s.activeTitle,
+            mediaTitle: s.mediaTitle,
+            lastLine: s.lastChatLine
+          });
+          s.lastChatLine = line;
+          showTempBubble(line, 3600);
+          s.nextChatAt = now + randRange(42_000, 74_000);
         }
 
-        // Resolve roupa ativa (Automático: Digital no PC/trabalhando; Casual andando/devocional/oração/cama)
-        const isWorkingMode =
-          s.activity === "pc" ||
-          (highMode === "server" &&
-            (s.serverOverride === "running" || s.serverOverride === "review" || s.serverOverride === "waiting"));
-        const resolvedOutfit: OutfitKind =
-          s.skin === "vnz-digital"
-            ? "digital"
-            : s.skin === "vnz-casual"
-              ? "casual"
-              : isWorkingMode
-                ? "digital"
-                : "casual";
+        // Passo da física de escalada (precisamos do resultado antes do gaze para usar gazeTargetX/Y!)
+        let climbVisualPhase: ClimbVisualPhase | null = null;
+        let climbLandFlash = 0;
+        let climbWallSide: -1 | 1 = 1;
+        let climbLabel: string | undefined;
+        let climbGazeX = 0;
+        let climbGazeY = 0;
+        let climbLiftPx = 0;
+        let climbTilt = 0;
+        let climbDir: 1 | -1 = s.dir;
 
-        if (s.skin !== "null-signal" && resolvedOutfit !== s.lastResolvedOutfit) {
-          s.lastResolvedOutfit = resolvedOutfit;
-          spawnOutfitSpark(resolvedOutfit);
-          triggerSquash(1.11, 0.9);
+        if (highMode === "climb" && s.climb) {
+          const climbRes = stepClimbMotion(s.climb, dtSec, {
+            displays: s.displays,
+            platforms: s.lastScreen?.platforms,
+            screenHash: s.lastScreen?.screenHash
+          });
+          s.climb = climbRes.done ? null : climbRes.state;
+          s.winX = climbRes.winX;
+          s.winY = climbRes.winY;
+          s.dir = climbRes.dir;
+          s.walkDist += climbRes.walkDistDelta;
+          climbVisualPhase = climbRes.visualPhase;
+          climbLandFlash = climbRes.landFlash;
+          climbWallSide = climbRes.wallSide;
+          climbLabel = climbRes.activePlatform?.label;
+          climbGazeX = climbRes.gazeTargetX;
+          climbGazeY = climbRes.gazeTargetY;
+          climbLiftPx = climbRes.liftPx;
+          climbTilt = climbRes.tilt;
+          climbDir = climbRes.dir;
+
+          for (const ev of climbRes.events) {
+            if (ev.squashX && ev.squashY) {
+              triggerSquash(ev.squashX, ev.squashY);
+            }
+            if (ev.type === "hop-takeoff") {
+              spawnDust(4, -s.dir * 20, "rgba(34, 211, 238, 0.65)");
+              if (ev.phase === "hop-word") {
+                const line = pickContextualLine({
+                  context: "hop-word",
+                  userName: s.identity.userName,
+                  petName: s.identity.petName,
+                  label: ev.platform?.label,
+                  lastLine: s.lastChatLine
+                });
+                s.lastChatLine = line;
+                showTempBubble(line, 2100);
+              }
+            } else if (ev.type === "land-word") {
+              spawnDust(5, 0, "rgba(34, 211, 238, 0.72)");
+            } else if (ev.type === "climb-effort") {
+              spawnDust(2, -climbRes.wallSide * 18, "rgba(226, 232, 240, 0.55)");
+            } else if (ev.type === "phase-changed") {
+              if (ev.phase === "walk-word") {
+                const line = pickContextualLine({
+                  context: "walk-word",
+                  userName: s.identity.userName,
+                  petName: s.identity.petName,
+                  label: ev.platform?.label,
+                  lastLine: s.lastChatLine
+                });
+                s.lastChatLine = line;
+                showTempBubble(line, 2400);
+              } else if (ev.phase === "ledge-sit") {
+                const line = pickContextualLine({
+                  context: "ledge-sit",
+                  userName: s.identity.userName,
+                  petName: s.identity.petName,
+                  label: ev.platform?.label,
+                  lastLine: s.lastChatLine
+                });
+                s.lastChatLine = line;
+                showTempBubble(line, 2600);
+              }
+            } else if (ev.type === "aborted-page-change") {
+              const line = pickContextualLine({
+                context: "climb-abort",
+                userName: s.identity.userName,
+                petName: s.identity.petName,
+                lastLine: s.lastChatLine
+              });
+              s.lastChatLine = line;
+              showTempBubble(line, 2400);
+            } else if (ev.type === "finished") {
+              spawnDust(7, 0, "rgba(220, 228, 244, 0.78)");
+            }
+          }
         }
 
-        // Atualiza as molas criticamente amortecidas de olhar (cabeça + tronco separados)
-        if ((highMode === "attention" || highMode === "drop-pause") && s.cursorScreen.active) {
-          const strength = easeSmoothstep(clamp((curDist - 12) / 140, 0, 1));
-          s.gaze.targetX = (curDx / Math.max(curDist, 1)) * strength;
-          s.gaze.targetY = (curDy / Math.max(curDist, 1)) * strength;
+        // Atualiza as molas criticamente amortecidas de olhar 9x9 vivo em TODOS os modos!
+        const cursorNormStrength = easeSmoothstep(clamp((curDist - 12) / 140, 0, 1));
+        const cursorDirX = (curDx / Math.max(curDist, 1)) * cursorNormStrength;
+        const cursorDirY = (curDy / Math.max(curDist, 1)) * cursorNormStrength;
+
+        if ((highMode === "attention" || highMode === "drop-pause" || highMode === "idle") && s.cursorScreen.active) {
+          s.gaze.targetX = cursorDirX;
+          s.gaze.targetY = cursorDirY;
+        } else if (highMode === "climb") {
+          if (climbVisualPhase === "ledge-sit" && cursorActiveForGaze) {
+            s.gaze.targetX = cursorDirX * 0.82;
+            s.gaze.targetY = cursorDirY * 0.76;
+          } else {
+            s.gaze.targetX = climbGazeX;
+            s.gaze.targetY = climbGazeY;
+          }
+        } else if (highMode === "pc" || highMode === "study") {
+          if (cursorActiveForGaze) {
+            s.gaze.targetX = cursorDirX * 0.62;
+            s.gaze.targetY = cursorDirY * 0.56;
+          } else {
+            s.gaze.targetX = 0;
+            s.gaze.targetY = 0;
+          }
+        } else if (highMode === "read") {
+          if (s.cursorScreen.active && (cursorIdleMs < 4200 || curDist < 260)) {
+            s.gaze.targetX = cursorDirX * 0.65;
+            s.gaze.targetY = clamp(cursorDirY * 0.55, -0.45, 0.55);
+          } else {
+            // Olhando naturalmente para as páginas do livro da esquerda para a direita!
+            s.gaze.targetX = Math.sin(timeSec * 1.15) * 0.24;
+            s.gaze.targetY = 0.44;
+          }
+        } else if (highMode === "drink" || highMode === "music" || highMode === "biceps") {
+          if (cursorActiveForGaze) {
+            s.gaze.targetX = cursorDirX * 0.58;
+            s.gaze.targetY = cursorDirY * 0.52;
+          } else {
+            s.gaze.targetX = 0;
+            s.gaze.targetY = 0;
+          }
+        } else if (highMode === "walking" && s.cursorScreen.active && curDist < 320) {
+          // Olhar sutil de cabeça enquanto caminha (sem travar a passada das pernas)
+          s.gaze.targetX = cursorDirX * 0.42;
+          s.gaze.targetY = cursorDirY * 0.35;
         } else {
           s.gaze.targetX = 0;
           s.gaze.targetY = 0;
         }
+
         followCriticalSpring(s.gaze.headX, s.gaze.targetX, 23, dtSec);
         followCriticalSpring(s.gaze.headY, s.gaze.targetY, 23, dtSec);
         followCriticalSpring(s.gaze.torsoX, s.gaze.headX.value, 12, dtSec);
@@ -1131,13 +2264,12 @@ export function PetOverlay() {
         let paintDizzyEyes = false;
         let dizzyIntensity = 0;
         let sweatIntensity = 0;
+        let skipStandingSprite = false;
 
         // Quais cenários desenhar nesta frame
         const showPcScene =
           highMode === "pc" ||
-          (highMode === "petting" && s.activity === "pc") ||
-          (highMode === "dizzy" && s.activity === "pc") ||
-          (highMode === "recover" && s.activity === "pc") ||
+          ((highMode === "petting" || highMode === "dizzy" || highMode === "recover") && s.activity === "pc") ||
           (highMode === "server" && s.serverOverride === "running");
         const showDevotionalScene =
           highMode === "devotional" ||
@@ -1151,6 +2283,19 @@ export function PetOverlay() {
         const showStudyScene =
           highMode === "study" ||
           ((highMode === "petting" || highMode === "dizzy" || highMode === "recover") && s.activity === "study");
+
+        const showReadScene = highMode === "read";
+        const showYawnScene = highMode === "yawn";
+        const showMusicScene = highMode === "music";
+        const showWardrobeSparkle =
+          s.skin !== "null-signal" &&
+          (highMode === "wardrobe" || (s.wardrobeSparkleUntil > now && s.wardrobeSparkleUntil > s.wardrobeSparkleStart));
+        const wardrobeSparkleProgress =
+          highMode === "wardrobe"
+            ? s.routineProgress
+            : clamp((now - s.wardrobeSparkleStart) / Math.max(1, s.wardrobeSparkleUntil - s.wardrobeSparkleStart), 0, 1);
+        const wardrobeSparkleOutfit =
+          highMode === "wardrobe" ? s.routine.wardrobeTargetOutfit ?? resolvedOutfit : s.wardrobeSparkleOutfit;
 
         if (highMode === "dragging") {
           s.walkVx = 0;
@@ -1184,11 +2329,100 @@ export function PetOverlay() {
           } else {
             frameIndex = MOV_POSE.airborne;
           }
+        } else if (highMode === "throwing" && s.throwState) {
+          s.walkVx = 0;
+          const allowPlatLand =
+            s.skin !== "null-signal" &&
+            s.climbEnabled &&
+            !s.isFullscreen &&
+            s.lastScreen !== null &&
+            nowWall - s.lastScreen.capturedAt < 120_000;
+          const throwRes = stepThrowPhysics(s.throwState, dtSec, {
+            displays: s.displays,
+            platforms: allowPlatLand ? s.lastScreen?.platforms : undefined,
+            allowPlatformLanding: allowPlatLand
+          });
+          s.throwState = throwRes.done ? null : throwRes.state;
+          s.winX = throwRes.state.x;
+          s.winY = throwRes.state.y;
+
+          const curDisp = findDisplayForWalkX(s.displays, s.winX + WIN_W / 2, s.winY + WIN_H / 2);
+          const curGroundY = curDisp.y + curDisp.height - WIN_H;
+          shadowOpacity = clamp(1 - Math.max(0, curGroundY - s.winY) / 165, 0, 1);
+          targetTilt = throwRes.tilt;
+          targetScaleX = throwRes.scaleX;
+          targetScaleY = throwRes.scaleY;
+          headX = clamp(-throwRes.state.vx * 0.0045, -5, 5);
+          headY = clamp(-throwRes.state.vy * 0.0035, -3, 3);
+          frameIndex = Math.hypot(throwRes.state.vx, throwRes.state.vy) > 540 ? MOV_POSE.shock : MOV_POSE.airborne;
+          flip = throwRes.state.vx < -40;
+          if (Math.abs(throwRes.state.vx) > 35) {
+            s.dir = throwRes.state.vx >= 0 ? 1 : -1;
+          }
+
+          for (const ev of throwRes.events) {
+            triggerSquash(ev.squashX, ev.squashY);
+            spawnDust(
+              ev.dustCount,
+              ev.dustVx,
+              ev.type === "land-platform" || ev.type === "bounce-left" || ev.type === "bounce-right" || ev.type === "bounce-top"
+                ? "rgba(56, 189, 248, 0.78)"
+                : "rgba(220, 228, 244, 0.78)"
+            );
+            if (
+              (ev.type === "bounce-left" || ev.type === "bounce-right" || ev.type === "bounce-top") &&
+              now - s.lastThrowBounceSpeechAt > 900
+            ) {
+              s.lastThrowBounceSpeechAt = now;
+              const line = pickContextualLine({
+                context: "throw-bounce",
+                userName: s.identity.userName,
+                petName: s.identity.petName,
+                lastLine: s.lastChatLine
+              });
+              s.lastChatLine = line;
+              showTempBubble(line, 1600);
+            } else if (ev.type === "land-platform" && ev.platform) {
+              s.pendingDizzyMs = 0;
+              s.climb = startClimbOnPlatform(
+                ev.platform,
+                s.lastScreen?.platforms ?? [ev.platform],
+                s.winX,
+                s.winY,
+                s.lastScreen?.screenHash ?? "",
+                s.displays
+              );
+              s.climbStartedAt = now;
+              s.climbStartedActiveKey = isNullDotWindow(s.activeApp, s.activeTitle)
+                ? ""
+                : normalizeWindowKey(s.activeApp, s.activeTitle);
+              s.climbHashCheckAt = now;
+              const line = pickContextualLine({
+                context: "throw-land-platform",
+                userName: s.identity.userName,
+                petName: s.identity.petName,
+                label: ev.platform.label,
+                lastLine: s.lastChatLine
+              });
+              s.lastChatLine = line;
+              showTempBubble(line, 2600);
+            } else if (ev.type === "land-ground") {
+              if (s.pendingDizzyMs > 0 || throwRes.state.bounces >= 2) {
+                const dizzyMs = Math.max(s.pendingDizzyMs, 2400);
+                s.dizzyTotalMs = dizzyMs;
+                s.dizzyUntil = now + dizzyMs;
+                s.recoverStartAt = s.dizzyUntil;
+                s.recoverUntil = s.dizzyUntil + 1050;
+                s.recoverAnnounced = false;
+                s.pendingDizzyMs = 0;
+                showTempBubble("Tô vendo estrelinhas... 😵‍💫", Math.min(2800, dizzyMs));
+              }
+            }
+          }
         } else if (highMode === "mouse-steal" && s.mouseSteal) {
           const ms = s.mouseSteal;
           const phaseElapsed = (now - ms.phaseStartedAt) / 1000;
 
-          // Antes do carry (notice/approach/grab), qualquer movimento real do usuário faz escapar na hora!
           const userMovedBeforeCarry =
             !ms.carryActiveInMain &&
             ms.phase !== "escaped" &&
@@ -1252,7 +2486,6 @@ export function PetOverlay() {
               ms.grabStarted = true;
               ms.carryActiveInMain = true;
               window.nullDot?.mouseCarry?.({ action: "start" });
-              // Recalcula direção de fuga com mais espaço livre a partir do ponto de captura
               const spaceRight = walkMaxX - s.winX;
               const spaceLeft = s.winX - walkMinX;
               if (ms.carryDir === 1 && spaceRight < 160 && spaceLeft > spaceRight) ms.carryDir = -1;
@@ -1266,8 +2499,6 @@ export function PetOverlay() {
               showTempBubble(line, 2300);
             }
             localLiftPx = 18 * 4 * u * (1 - u);
-            // Pose de mão estendida agarrando o mouse no ar -> recolhendo para arrancar correndo
-            // (em MOV_POSE.wave o braço erguido aponta para a esquerda no sprite original, então espelhamos para alinhar ao lado do bote!)
             const inWaveGrab = u >= 0.25 && u < 0.72;
             frameIndex = u < 0.25 ? MOV_POSE.anticipation : inWaveGrab ? MOV_POSE.wave : MOV_POSE.smirk;
             flip = inWaveGrab ? ms.carryDir === 1 : ms.carryDir === -1;
@@ -1275,7 +2506,6 @@ export function PetOverlay() {
             targetScaleX = u < 0.65 ? 0.95 : 1.05;
             targetTilt = ms.carryDir * (u < 0.55 ? 0.08 : 0.04);
 
-            // Já começa a puxar o cursor real do SO em direção à mãozinha enquanto agarra
             const grabHandX = s.winX + CENTER_X + ms.carryDir * (u < 0.52 ? 17 : 8);
             const grabHandY = s.winY + FLOOR_Y - (u < 0.52 ? 39 : 24);
             ms.accumCarryDx += clamp((grabHandX - s.cursorScreen.x) * dtSec * 4.5, -140 * dtSec, 140 * dtSec);
@@ -1298,7 +2528,6 @@ export function PetOverlay() {
               s.walkVx = ms.carryDir * CARRY_RUN_SPEED * 0.75;
             }
           } else if (ms.phase === "carry") {
-            // Corre pela barra levando o cursor grudado embaixo do braço via ydotool (solta no ato se o usuário mexer!)
             s.dir = ms.carryDir;
             const targetVx = ms.carryDir * CARRY_RUN_SPEED;
             s.walkVx += (targetVx - s.walkVx) * Math.min(1, dtSec * 12);
@@ -1309,7 +2538,6 @@ export function PetOverlay() {
             s.walkDist += Math.abs(actualDx);
             ms.carryDist += Math.abs(actualDx);
 
-            // Acompanha desnível entre monitores
             const nextDisp = findDisplayForWalkX(s.displays, s.winX + WIN_W / 2, s.winY + WIN_H / 2);
             const nextGroundY = nextDisp.y + nextDisp.height - WIN_H;
             if (Math.abs(s.winY - nextGroundY) > 0.5) {
@@ -1318,7 +2546,6 @@ export function PetOverlay() {
               s.winY = nextGroundY;
             }
 
-            // Mantém o ponteiro real alinhado ao mouse debaixo do braço enquanto corre
             const armX = s.winX + CENTER_X + ms.carryDir * 10;
             const armY = s.winY + FLOOR_Y - 24;
             const pullX = clamp((armX - s.cursorScreen.x) * dtSec * 2.4, -70 * dtSec, 70 * dtSec);
@@ -1384,7 +2611,6 @@ export function PetOverlay() {
               frameIndex = MOV_POSE.idle;
             }
           } else {
-            // Fase "done": devolveu sozinho rindo
             s.walkVx *= Math.pow(0.01, dtSec);
             frameIndex = MOV_POSE.laugh;
             targetScaleY = 1 + Math.sin(timeSec * 14) * 0.015;
@@ -1409,39 +2635,63 @@ export function PetOverlay() {
         } else if (highMode === "study") {
           s.walkVx = 0;
           localXShift = -22;
-          flip = true; // Espelha o braço erguido para o lado direito, segurando a haste da plaquinha!
           shadowRadiusScale = 1.15;
-          if (s.studyTimer.running) {
-            const cycle = timeSec % 9.2;
-            if (cycle < 6.8) {
-              frameIndex = MOV_POSE.wave;
-            } else if (cycle < 8.1) {
-              frameIndex = MOV_POSE.greeting;
-            } else {
-              frameIndex = MOV_POSE.waveHigh;
-            }
-            targetScaleY = 1 + Math.sin(timeSec * 2.4) * 0.008;
-            headX = Math.sin(timeSec * 1.6) * 0.9;
-            headY = Math.sin(timeSec * 2.1) * 0.6;
+          // Olhar 9x9 vivo com intensidade moderada quando o cursor está ativo; volta à pose segurando a placa quando ocioso
+          const fallbackStudyFrame = s.studyTimer.running
+            ? timeSec % 9.2 < 6.8
+              ? MOV_POSE.wave
+              : timeSec % 9.2 < 8.1
+                ? MOV_POSE.greeting
+                : MOV_POSE.waveHigh
+            : MOV_POSE.wave;
+          const look = cursorActiveForGaze
+            ? sampleLook9x9(s.gaze, 0.24, 0.45, fallbackStudyFrame, 0.09)
+            : { frameIndex: fallbackStudyFrame, flip: true, yaw: 0, pitch: 0, active: false };
+
+          if (look.active) {
+            frameIndex = look.frameIndex;
+            flip = look.flip;
+            localXShift = -22 + 1.1 * s.gaze.torsoX.value;
+            headX = 3.2 * (s.gaze.headX.value - s.gaze.torsoX.value) + 1.0 * look.yaw;
+            headY = 1.8 * (s.gaze.headY.value - s.gaze.torsoY.value) + 0.8 * look.pitch;
+            targetTilt = 0.015 * s.gaze.torsoX.value;
+            targetScaleY = 1 + Math.sin(timeSec * (s.studyTimer.running ? 2.4 : 1.5)) * 0.007;
           } else {
-            frameIndex = MOV_POSE.wave;
-            targetScaleY = 1 + Math.sin(timeSec * 1.5) * 0.004;
-            headY = 0.8;
+            flip = true;
+            frameIndex = fallbackStudyFrame;
+            targetScaleY = 1 + Math.sin(timeSec * (s.studyTimer.running ? 2.4 : 1.5)) * (s.studyTimer.running ? 0.008 : 0.004);
+            headX = s.studyTimer.running ? Math.sin(timeSec * 1.6) * 0.9 : 0;
+            headY = s.studyTimer.running ? Math.sin(timeSec * 2.1) * 0.6 : 0.8;
           }
         } else if (highMode === "pc") {
           s.walkVx = 0;
           localYShift = PC_SEAT_OFFSET_Y;
           shadowRadiusScale = 1.35;
           const cycle = timeSec % 8.4;
-          if (cycle < 6.4) {
-            frameIndex = sampleTrackFrame(MOV_TRACKS.working, timeSec);
-            headX = Math.sin(timeSec * 7.5) * 1.6;
-            headY = Math.sin(timeSec * 6.0) * 1.7;
-            targetScaleY = 1 + Math.sin(timeSec * 12) * 0.007;
+          const basePcFrame =
+            cycle < 6.4 ? sampleTrackFrame(MOV_TRACKS.working, timeSec) : sampleTrackFrame(MOV_TRACKS.review, cycle - 6.4);
+          const look = cursorActiveForGaze
+            ? sampleLook9x9(s.gaze, 0.16, 0.45, basePcFrame, 0.08)
+            : { frameIndex: basePcFrame, flip: false, yaw: 0, pitch: 0, active: false };
+
+          if (look.active) {
+            frameIndex = look.frameIndex;
+            flip = look.flip;
+            localXShift = 1.2 * s.gaze.torsoX.value;
+            headX = 3.6 * (s.gaze.headX.value - s.gaze.torsoX.value) + 1.1 * look.yaw;
+            headY = 2.0 * (s.gaze.headY.value - s.gaze.torsoY.value) + 0.9 * look.pitch + Math.sin(timeSec * 6.0) * 0.6;
+            targetTilt = 0.016 * s.gaze.torsoX.value;
+            targetScaleY = 1 + Math.sin(timeSec * 10) * 0.006;
           } else {
-            frameIndex = sampleTrackFrame(MOV_TRACKS.review, cycle - 6.4);
-            headX = Math.sin(timeSec * 2.2) * 1.6;
-            headY = Math.sin(timeSec * 1.8) * 0.7;
+            frameIndex = basePcFrame;
+            if (cycle < 6.4) {
+              headX = Math.sin(timeSec * 7.5) * 1.6;
+              headY = Math.sin(timeSec * 6.0) * 1.7;
+              targetScaleY = 1 + Math.sin(timeSec * 12) * 0.007;
+            } else {
+              headX = Math.sin(timeSec * 2.2) * 1.6;
+              headY = Math.sin(timeSec * 1.8) * 0.7;
+            }
           }
         } else if (highMode === "devotional") {
           s.walkVx = 0;
@@ -1473,11 +2723,191 @@ export function PetOverlay() {
           s.walkVx = 0;
           shadowOpacity = 0;
           frameIndex = MOV_POSE.shut;
-          // Cabeça centrada no travesseiro (floorY - 69..37), queixo na dobra do cobertor (floorY - 38)
           targetTilt = -0.03 + Math.sin(timeSec * 0.85) * 0.014;
           targetScaleY = 1 + Math.sin(timeSec * 1.65) * 0.008;
           targetScaleX = 1 - Math.sin(timeSec * 1.65) * 0.004;
           headY = Math.sin(timeSec * 1.65) * 0.65;
+        } else if (highMode === "climb" && climbVisualPhase) {
+          s.walkVx = 0;
+          localLiftPx = climbLiftPx;
+          targetTilt = climbTilt;
+
+          if (climbVisualPhase === "inspect") {
+            const look = sampleLook9x9(s.gaze, 0.88, 0.9, MOV_POSE.thinking);
+            frameIndex = look.frameIndex;
+            flip = look.flip;
+            headX = 4.2 * (s.gaze.headX.value - s.gaze.torsoX.value) + 1.2 * look.yaw;
+            headY = 2.4 * (s.gaze.headY.value - s.gaze.torsoY.value) - 1.4;
+          } else if (climbVisualPhase === "move-to-base") {
+            const stride = (s.walkDist / 52) % 1;
+            frameIndex = MOV_ATLAS.run + Math.floor(stride * 32);
+            flip = climbDir === -1;
+            targetScaleY = 1 - 0.02 * Math.sin(stride * TAU * 2);
+            targetScaleX = 1 + 0.014 * Math.sin(stride * TAU * 2);
+          } else if (climbVisualPhase === "climb-up") {
+            shadowOpacity = 0;
+            const approach = s.climb?.plan.climbApproach ?? "word-ladder";
+            if (approach === "wall") {
+              frameIndex = Math.floor(timeSec * 7.5) % 2 === 0 ? MOV_POSE.anticipation : MOV_POSE.airborne;
+              flip = climbWallSide === -1;
+              headY = -1.6;
+            } else {
+              frameIndex = (s.climb?.hopPauseSec ?? 0) > 0 ? MOV_POSE.anticipation : MOV_POSE.airborne;
+              flip = climbDir === -1;
+            }
+          } else if (climbVisualPhase === "walk-word") {
+            shadowOpacity = 0.55;
+            shadowRadiusScale = 0.72;
+            const stride = (s.walkDist / 44) % 1;
+            frameIndex = MOV_ATLAS.walk + Math.floor(stride * 32);
+            flip = climbDir === -1;
+            targetScaleY = 1 - 0.012 * Math.sin(stride * TAU * 2);
+            targetScaleX = 1 + 0.008 * Math.sin(stride * TAU * 2);
+          } else if (climbVisualPhase === "ledge-sit") {
+            shadowOpacity = 0;
+            // drawLedgeSitScene assenta o quadril na borda: yawLimit=0.16 mantém corpo frontal (cols 0..1) alinhado às pernas!
+            const look = sampleLook9x9(s.gaze, 0.16, 0.6, sampleTrackFrame(MOV_TRACKS.idle, timeSec), 0.04);
+            frameIndex = look.frameIndex;
+            flip = look.flip;
+            localXShift = 1.1 * s.gaze.torsoX.value;
+            headX = 3.2 * (s.gaze.headX.value - s.gaze.torsoX.value) + 1.0 * look.yaw;
+            headY = 2.0 * (s.gaze.headY.value - s.gaze.torsoY.value) + 0.9 * look.pitch;
+            targetScaleY = 1 + Math.sin(timeSec * 2.2) * 0.008;
+          } else if (climbVisualPhase === "hop-word" || climbVisualPhase === "descend") {
+            shadowOpacity = 0;
+            frameIndex = MOV_POSE.airborne;
+            flip = climbDir === -1;
+            targetScaleX = 0.94;
+            targetScaleY = 1.07;
+          }
+        } else if (highMode === "drink") {
+          s.walkVx = 0;
+          const sipCycle = Math.sin(s.routinePhaseSec * 2.4);
+          const fallbackDrink = s.routinePhaseSec > 4.8 ? MOV_POSE.relief : MOV_POSE.idle;
+          // yawLimit=0.16 mantém corpo 100% frontal (cols 0..1) para o ombro do rig nunca descolar do tronco!
+          const look = cursorActiveForGaze
+            ? sampleLook9x9(s.gaze, 0.16, 0.42, fallbackDrink, 0.08)
+            : { frameIndex: fallbackDrink, flip: false, yaw: 0, pitch: 0, active: false };
+          frameIndex = look.active && !look.flip ? look.frameIndex : fallbackDrink;
+          flip = false;
+          targetTilt = -0.045 * Math.max(0, sipCycle) + 0.012 * s.gaze.torsoX.value;
+          targetScaleY = 1 + Math.sin(timeSec * 3.0) * 0.009;
+          headX = look.active ? 2.2 * (s.gaze.headX.value - s.gaze.torsoX.value) + (look.flip ? 2.0 : 0.8) * look.yaw : 0.4;
+          headY = -1.2 * Math.max(0, sipCycle) + (look.active ? 1.2 * look.pitch : 0);
+        } else if (highMode === "read") {
+          s.walkVx = 0;
+          shadowRadiusScale = 1.22;
+          // yawLimit=0.16 mantém ombros e quadril frontais (cols 0..1) alinhados ao livro e às pernas sentadas no pufe!
+          const look = cursorActiveForGaze
+            ? sampleLook9x9(s.gaze, 0.16, 0.48, MOV_POSE.idle, 0.05)
+            : { frameIndex: MOV_POSE.idle, flip: false, yaw: 0, pitch: 0, active: false };
+          frameIndex = look.frameIndex;
+          flip = look.flip;
+          localXShift = 0.8 * s.gaze.torsoX.value;
+          headX = 2.4 * (s.gaze.headX.value - s.gaze.torsoX.value) + 0.8 * look.yaw;
+          headY = 1.6 * (s.gaze.headY.value - s.gaze.torsoY.value) + 1.0 * look.pitch;
+          targetTilt = 0.014 * s.gaze.torsoX.value;
+          targetScaleY = 1 + Math.sin(timeSec * 1.9) * 0.007;
+        } else if (highMode === "yawn") {
+          s.walkVx = 0;
+          const p = s.routineProgress;
+          if (p < 0.22) {
+            frameIndex = transitionFrame(MOV_POSE.idle, MOV_POSE.halfBlink, s.routinePhaseSec, 0.25);
+          } else if (p < 0.72) {
+            frameIndex = MOV_POSE.shut;
+          } else {
+            frameIndex = transitionFrame(MOV_POSE.halfBlink, MOV_POSE.relief, (p - 0.72) * 2.5, 0.28);
+          }
+          const stretch = Math.sin(p * Math.PI);
+          targetScaleY = 1 + stretch * 0.045;
+          targetScaleX = 1 - stretch * 0.025;
+          targetTilt = Math.sin(timeSec * 1.6) * 0.035;
+          headY = -1.4 * stretch;
+        } else if (highMode === "wardrobe") {
+          s.walkVx = 0;
+          const p = s.routineProgress;
+          if (p < 0.45) {
+            frameIndex = MOV_POSE.anticipation;
+            targetScaleX = 1.07;
+            targetScaleY = 0.93;
+            targetTilt = Math.sin(p * Math.PI * 6) * 0.08;
+          } else {
+            frameIndex = p < 0.78 ? MOV_POSE.greeting : MOV_POSE.laugh;
+            localLiftPx = Math.sin(((p - 0.45) / 0.55) * Math.PI) * 10;
+            targetScaleX = 0.96;
+            targetScaleY = 1.05;
+          }
+        } else if (highMode === "music") {
+          s.walkVx = 0;
+          const beat = Math.sin(timeSec * 8.2);
+          // Poses estritamente frontais (smirk / relief curtindo o som / idle — nunca laugh nem perfil) para o fone abraçar a cabeça 1:1!
+          const musicCycle = Math.floor(timeSec * 0.9) % 3;
+          const fallbackMusic = musicCycle === 0 ? MOV_POSE.smirk : musicCycle === 1 ? MOV_POSE.relief : MOV_POSE.idle;
+          const look = cursorActiveForGaze
+            ? sampleLook9x9(s.gaze, 0.16, 0.36, fallbackMusic, 0.08)
+            : { frameIndex: fallbackMusic, flip: false, yaw: 0, pitch: 0, active: false };
+          frameIndex = look.frameIndex;
+          flip = look.flip;
+          targetTilt = Math.sin(timeSec * 4.1) * 0.052;
+          targetScaleY = 1 + Math.abs(beat) * 0.016;
+          targetScaleX = 1 - Math.abs(beat) * 0.011;
+          headX = Math.sin(timeSec * 4.1) * 1.4 + (look.active ? 1.6 * look.yaw : 0);
+          headY = beat * 1.9 + (look.active ? 0.9 * look.pitch : 0);
+        } else if (highMode === "biceps") {
+          s.walkVx = 0;
+          const curl = 0.5 - 0.5 * Math.cos((s.routinePhaseSec * TAU) / 1.35);
+          const fallbackBiceps = curl > 0.72 ? MOV_POSE.smirk : MOV_POSE.idle;
+          // yawLimit=0.16 mantém corpo 100% frontal (cols 0..1) para o braço direito riggado ficar colado no ombro!
+          const look = cursorActiveForGaze
+            ? sampleLook9x9(s.gaze, 0.16, 0.4, fallbackBiceps, 0.08)
+            : { frameIndex: fallbackBiceps, flip: false, yaw: 0, pitch: 0, active: false };
+          frameIndex = look.active && !look.flip ? look.frameIndex : fallbackBiceps;
+          flip = false;
+          targetTilt = -0.036 * curl;
+          targetScaleX = 1 + curl * 0.022;
+          targetScaleY = 1 - curl * 0.014;
+          headX = look.active
+            ? 2.0 * (s.gaze.headX.value - s.gaze.torsoX.value) + (look.flip ? 1.8 : 0.8) * look.yaw
+            : -0.5 * curl;
+          headY = 0.8 * curl + (look.active ? 1.0 * look.pitch : 0);
+        } else if (highMode === "pushup") {
+          s.walkVx = 0;
+          shadowOpacity = 0;
+          skipStandingSprite = true;
+        } else if (highMode === "watch-movie") {
+          // Em filme real (ou tela cheia), desliza rápido até o canto inferior mais próximo e deita virado pro centro!
+          const curDisp = findDisplayForWalkX(s.displays, s.winX + CENTER_X, s.winY + FLOOR_Y);
+          const leftCornerX = curDisp.x + 10;
+          const rightCornerX = curDisp.x + curDisp.width - WIN_W - 10;
+          const goLeft = Math.abs(s.winX - leftCornerX) < Math.abs(s.winX - rightCornerX);
+          const targetCornerX = goLeft ? leftCornerX : rightCornerX;
+          const shouldSeekCorner = s.routine.mediaReactive || s.isFullscreen;
+          const distToCorner = targetCornerX - s.winX;
+
+          if (shouldSeekCorner && Math.abs(distToCorner) > 5) {
+            const step = Math.sign(distToCorner) * Math.min(Math.abs(distToCorner), 230 * dtSec);
+            s.winX += step;
+            s.winY = groundY;
+            s.dir = distToCorner >= 0 ? 1 : -1;
+            s.walkVx = Math.sign(distToCorner) * 230;
+            s.walkDist += Math.abs(step);
+            const stride = (s.walkDist / 44) % 1;
+            frameIndex = MOV_ATLAS.walk + Math.floor(stride * 32);
+            flip = s.dir === -1;
+          } else {
+            if (shouldSeekCorner) s.winX = targetCornerX;
+            s.winY = groundY;
+            s.walkVx = 0;
+            // Virado para dentro da tela (se está no canto esquerdo olha p/ direita; no direito olha p/ esquerda)
+            s.dir = shouldSeekCorner ? (goLeft ? 1 : -1) : 1;
+            shadowOpacity = 0;
+            skipStandingSprite = true;
+          }
+        } else if (highMode === "nap") {
+          s.walkVx = 0;
+          s.winY = groundY;
+          shadowOpacity = 0;
+          skipStandingSprite = true;
         } else if (highMode === "dizzy") {
           s.walkVx = 0;
           const remaining = s.dizzyUntil - now;
@@ -1506,19 +2936,14 @@ export function PetOverlay() {
         } else if (highMode === "attention" || highMode === "drop-pause") {
           s.walkVx *= Math.pow(0.002, dtSec);
           const g = s.gaze;
-          const yaw = clamp(0.76 * g.headX.value + 0.24 * g.torsoX.value, -1, 1);
-          const pitch = clamp(0.76 * g.headY.value + 0.24 * g.torsoY.value, -1, 1);
-          const resting = Math.abs(yaw) + Math.abs(pitch) + Math.abs(g.targetX) + Math.abs(g.targetY) < 0.035;
-          const column = Math.round(Math.abs(yaw) * 8);
-          const row = Math.round((pitch + 1) * 4);
-
+          const look = sampleLook9x9(g, 1, 1, sampleTrackFrame(MOV_TRACKS.idle, timeSec), 0.035);
           localXShift = 2.4 * g.torsoX.value;
-          frameIndex = resting ? sampleTrackFrame(MOV_TRACKS.idle, timeSec) : MOV_ATLAS.look + row * 9 + column;
-          flip = yaw < 0 && column > 0;
+          frameIndex = look.frameIndex;
+          flip = look.flip;
           targetTilt = 0.022 * g.torsoX.value;
           targetScaleY = 1 + 0.008 * Math.sin(timeSec * 2.5);
-          headX = 5.5 * (g.headX.value - g.torsoX.value) + 1.4 * yaw;
-          headY = 2.8 * (g.headY.value - g.torsoY.value) + 1.3 * pitch;
+          headX = 5.5 * (g.headX.value - g.torsoX.value) + 1.4 * look.yaw;
+          headY = 2.8 * (g.headY.value - g.torsoY.value) + 1.3 * look.pitch;
         } else if (highMode === "falling") {
           s.walkVx = 0;
           s.fallVy = Math.min(780, s.fallVy + 1250 * dtSec);
@@ -1601,7 +3026,6 @@ export function PetOverlay() {
               frameIndex = transitionFrame(MOV_POSE.discovery, MOV_POSE.thinking, elapsed - 2.35, 0.2);
             }
           } else {
-            // Corridinha animada entre todas as telas (145 px/s + poeirinha extra!)
             const targetVx = s.dir * SPRINT_SPEED;
             s.walkVx += (targetVx - s.walkVx) * Math.min(1, dtSec * 10);
             s.winX += s.walkVx * dtSec;
@@ -1621,7 +3045,6 @@ export function PetOverlay() {
               spawnDust(5, 45);
             }
 
-            // Interpolação suave do eixo Y ao cruzar entre monitores de alturas diferentes
             const nextDisp = findDisplayForWalkX(s.displays, s.winX + WIN_W / 2, s.winY + WIN_H / 2);
             const nextGroundY = nextDisp.y + nextDisp.height - WIN_H;
             if (Math.abs(s.winY - nextGroundY) > 0.5) {
@@ -1645,7 +3068,6 @@ export function PetOverlay() {
             }
           }
         } else if (highMode === "walking") {
-          // Caminhada fluida multi-monitor usando bounds combinados de TODAS as telas!
           const marginSlow = 70;
           const distEdge = s.dir === 1 ? walkMaxX - s.winX : s.winX - walkMinX;
           const edgeFactor = clamp(distEdge / marginSlow, 0.35, 1);
@@ -1669,7 +3091,6 @@ export function PetOverlay() {
             spawnDust(4, 34);
           }
 
-          // Interpola suavemente s.winY até o targetGroundY do monitor atual ao cruzar entre telas
           const nextDisp = findDisplayForWalkX(s.displays, s.winX + WIN_W / 2, s.winY + WIN_H / 2);
           const targetGroundY = nextDisp.y + nextDisp.height - WIN_H;
           if (Math.abs(s.winY - targetGroundY) > 0.5) {
@@ -1679,8 +3100,7 @@ export function PetOverlay() {
             s.winY = targetGroundY;
           }
 
-          // Sorteia mini-ação espontânea a cada 18..32s sem travar
-          if (now >= s.nextSpontaneousAt && distEdge > 90) {
+          if (now >= s.nextSpontaneousAt && distEdge > 90 && !promptRef.current) {
             const kinds: SpontaneousKind[] = ["hop", "wave", "idea", "sprint"];
             const pool = kinds.filter((k) => k !== s.lastSpontaneousKind);
             const kind = pool[Math.floor(Math.random() * pool.length)] ?? "hop";
@@ -1693,7 +3113,7 @@ export function PetOverlay() {
             s.lastSpontaneousKind = kind;
             s.spontaneous = { kind, startedAt: now, until: now + durMs, peakTriggered: false };
             if (kind === "wave" && !bubbleRef.current) {
-              const greets = ["Opa, tudo certo?", "Tô por aqui! 👋", "Bora que bora!"];
+              const greets = [`Opa ${s.identity.userName}, tudo certo?`, "Tô por aqui! 👋", "Bora que bora!"];
               showTempBubble(greets[Math.floor(Math.random() * greets.length)], 2200);
             } else if (kind === "sprint" && !bubbleRef.current && Math.random() < 0.55) {
               showTempBubble("Corridinha! 💨", 1700);
@@ -1708,6 +3128,9 @@ export function PetOverlay() {
           targetScaleY = 1 - 0.012 * Math.sin(stride * TAU * 2);
           targetScaleX = 1 + 0.008 * Math.sin(stride * TAU * 2);
           targetTilt = s.dir * 0.014 * Math.sin(stride * TAU) + s.walkVx * 0.00032;
+          // Olhar sutil acompanhando o cursor mesmo durante a caminhada!
+          headX = 2.6 * s.gaze.headX.value;
+          headY = 1.6 * s.gaze.headY.value;
 
           const halfStep = Math.floor((s.walkDist / 48) * 2);
           if (halfStep !== s.lastDustHalfStep) {
@@ -1785,11 +3208,18 @@ export function PetOverlay() {
               frameIndex = sampleTrackFrame(MOV_TRACKS.idle, stSec);
           }
         } else {
+          // Idle: olhar 9x9 completo acompanhando o cursor suavemente!
           s.walkVx = 0;
-          frameIndex = sampleTrackFrame(MOV_TRACKS.idle, timeSec);
+          const g = s.gaze;
+          const look = s.cursorScreen.active
+            ? sampleLook9x9(g, 0.92, 0.88, sampleTrackFrame(MOV_TRACKS.idle, timeSec), 0.04)
+            : { frameIndex: sampleTrackFrame(MOV_TRACKS.idle, timeSec), flip: false, yaw: 0, pitch: 0, active: false };
+          frameIndex = look.frameIndex;
+          flip = look.flip;
+          localXShift = 1.8 * g.torsoX.value;
           targetScaleY = 1 + Math.sin(timeSec * 2.7) * 0.008;
-          headX = Math.sin(timeSec * 1.8) * 1.4;
-          headY = Math.sin(timeSec * 1.4) * 0.7;
+          headX = look.active ? 4.4 * (g.headX.value - g.torsoX.value) + 1.2 * look.yaw : Math.sin(timeSec * 1.8) * 1.4;
+          headY = look.active ? 2.4 * (g.headY.value - g.torsoY.value) + 1.1 * look.pitch : Math.sin(timeSec * 1.4) * 0.7;
         }
 
         // Integra molas de inclinação e squash/stretch
@@ -1819,7 +3249,7 @@ export function PetOverlay() {
           p.vx *= Math.pow(0.18, dtSec);
         }
 
-        // Atualiza coraçõezinhos flutuando (carinho na cabeça)
+        // Atualiza coraçõezinhos flutuando (carinho na cabeça / comemoração)
         for (let i = s.hearts.length - 1; i >= 0; i--) {
           const h = s.hearts[i];
           h.life += dtSec;
@@ -1842,12 +3272,32 @@ export function PetOverlay() {
           window.nullDot?.movePetWindow(rx, ry);
         }
 
-        // Sincroniza a máscara X11 ShapeInput apenas quando muda (deixa cantos vazios 100% click-through!)
-        const hasBubbleNow = Boolean(bubbleRef.current);
-        const shapeKey = `${s.dragging ? "D" : "N"}:${s.activity}:${hasBubbleNow ? "B" : "0"}`;
+        // Sincroniza a máscara X11 ShapeInput apenas quando muda (deixa áreas vazias 100% click-through!)
+        const hasBubbleNow = Boolean(bubbleRef.current || promptRef.current);
+        const bubbleHNow = hasBubbleNow ? s.bubbleHeightPx || (promptRef.current ? 66 : 36) : 0;
+        const inputVisualMode: InputVisualMode =
+          highMode === "climb"
+            ? climbVisualPhase === "ledge-sit"
+              ? "ledge-sit"
+              : "climb"
+            : highMode === "throwing"
+              ? "throwing"
+              : highMode === "drink" ||
+                  highMode === "read" ||
+                  highMode === "yawn" ||
+                  highMode === "wardrobe" ||
+                  highMode === "music" ||
+                  highMode === "biceps" ||
+                  highMode === "pushup" ||
+                  highMode === "watch-movie" ||
+                  highMode === "nap"
+                ? highMode
+                : s.activity;
+
+        const shapeKey = `${s.dragging ? "D" : "N"}:${inputVisualMode}:${hasBubbleNow ? Math.ceil(bubbleHNow) : "0"}`;
         if (shapeKey !== s.lastInputShapeKey) {
           s.lastInputShapeKey = shapeKey;
-          window.nullDot?.setInputShape?.(computeInputRects(s.activity, hasBubbleNow, s.dragging));
+          window.nullDot?.setInputShape?.(computeInputRects(inputVisualMode, hasBubbleNow, bubbleHNow, s.dragging));
         }
 
         // RENDERIZAÇÃO 60FPS (suporte HiDPI mantendo espaço lógico 148x148)
@@ -1877,16 +3327,22 @@ export function PetOverlay() {
               shadowRadiusScale
             );
 
-            // 2) Camadas de fundo dos cenários (cadeira, cama-fundo, aura/oração)
+            const riggedMovImg = resolvedOutfit === "digital" ? imgs.digitalMov : imgs.casualMov;
+            const rutinaImg = resolvedOutfit === "digital" ? imgs.digitalRotina : imgs.casualRotina;
+            const rutinaReady = isRoutineAtlasReady(rutinaImg);
+
+            // 2) Camadas de fundo dos cenários (cadeira, cama-fundo, aura/oração, almofada leitura só se fallback sem atlas rotina)
             if (showPcScene) {
               drawDeskBack(ctx, CENTER_X, FLOOR_Y, resolvedOutfit);
             } else if (showBedScene) {
               drawBedBack(ctx, CENTER_X, FLOOR_Y);
             } else if (showPrayerScene) {
               drawPrayerScene(ctx, CENTER_X, FLOOR_Y, timeSec);
+            } else if (showReadScene && !rutinaReady) {
+              drawReadBack(ctx, CENTER_X, FLOOR_Y, resolvedOutfit);
             }
 
-            // 3) Partículas nos pés / troca de roupa
+            // 3) Partículas nos pés / troca de roupa / quique
             for (const p of s.particles) {
               const alpha = Math.max(0, 1 - p.life / p.maxLife);
               ctx.save();
@@ -1896,12 +3352,121 @@ export function PetOverlay() {
               ctx.restore();
             }
 
-            // 4) Personagem (Null Signal ou Atlas Mini-vnz1nxz 257-quadros sem costuras!)
-            if (s.skin === "null-signal") {
+            // 4) Personagem: atlas dedicado de rotina (`*-rotina.webp`) com qualidade pixel-art studio,
+            //    Null Signal clássico ou Atlas Mini-vnz1nxz 257-quadros sem costuras!
+            const riggedReady =
+              s.skin !== "null-signal" &&
+              !s.dragging &&
+              (rutinaReady || (riggedMovImg.complete && riggedMovImg.naturalWidth > 0));
+            const riggedKind:
+              | "pushup"
+              | "drink"
+              | "biceps"
+              | "read"
+              | "ledge-sit"
+              | "wall-climb"
+              | "watch-movie"
+              | "nap"
+              | null = !riggedReady
+              ? null
+              : highMode === "pushup"
+                ? "pushup"
+                : highMode === "watch-movie" && skipStandingSprite
+                  ? "watch-movie"
+                  : highMode === "nap"
+                    ? "nap"
+                    : highMode === "drink"
+                      ? "drink"
+                      : highMode === "biceps"
+                        ? "biceps"
+                        : highMode === "read"
+                          ? "read"
+                          : highMode === "climb" && climbVisualPhase === "ledge-sit"
+                            ? "ledge-sit"
+                            : highMode === "climb" &&
+                                climbVisualPhase === "climb-up" &&
+                                s.climb?.plan.climbApproach === "wall"
+                              ? "wall-climb"
+                              : null;
+            const riggedPose = {
+              movImg: riggedMovImg,
+              rotinaImg: rutinaReady ? rutinaImg : null,
+              frameIndex,
+              headX,
+              headY,
+              tilt: s.tilt,
+              scaleX: s.scaleX,
+              scaleY: s.scaleY
+            };
+
+            if (riggedKind === "pushup") {
+              drawPushupScene(ctx, CENTER_X, FLOOR_Y, resolvedOutfit, s.routinePhaseSec, timeSec, {
+                movImg: riggedMovImg,
+                rotinaImg: rutinaReady ? rutinaImg : null,
+                dir: s.dir
+              });
+            } else if (riggedKind === "watch-movie") {
+              drawMovieWatchScene(ctx, CENTER_X, FLOOR_Y, resolvedOutfit, s.routinePhaseSec, timeSec, {
+                rotinaImg: rutinaReady ? rutinaImg : null,
+                dir: s.dir
+              });
+            } else if (riggedKind === "nap") {
+              drawCalmNapScene(ctx, CENTER_X, FLOOR_Y, resolvedOutfit, s.routinePhaseSec, timeSec, {
+                rotinaImg: rutinaReady ? rutinaImg : null,
+                dir: 1
+              });
+            } else if (riggedKind === "drink") {
+              drawDrinkScene(
+                ctx,
+                CENTER_X + localXShift,
+                FLOOR_Y + localYShift,
+                resolvedOutfit,
+                s.routinePhaseSec,
+                timeSec,
+                riggedPose
+              );
+            } else if (riggedKind === "biceps") {
+              drawBicepsScene(
+                ctx,
+                CENTER_X + localXShift,
+                FLOOR_Y + localYShift,
+                resolvedOutfit,
+                s.routinePhaseSec,
+                timeSec,
+                { ...riggedPose, dir: 1 }
+              );
+            } else if (riggedKind === "read") {
+              drawReadScene(ctx, CENTER_X + localXShift, FLOOR_Y + localYShift, resolvedOutfit, timeSec, {
+                ...riggedPose,
+                flip
+              });
+            } else if (riggedKind === "ledge-sit") {
+              drawLedgeSitScene(ctx, CENTER_X + localXShift, FLOOR_Y, resolvedOutfit, timeSec, {
+                ...riggedPose,
+                flip
+              });
+            } else if (riggedKind === "wall-climb") {
+              drawWallClimbScene(ctx, CENTER_X, FLOOR_Y, resolvedOutfit, timeSec, {
+                movImg: riggedMovImg,
+                rotinaImg: rutinaReady ? rutinaImg : null,
+                wallSide: climbWallSide,
+                tilt: s.tilt,
+                scaleX: s.scaleX,
+                scaleY: s.scaleY
+              });
+            } else if (skipStandingSprite) {
+              // Cena riggada ainda carregando o atlas: não desenha sprite em pé sobreposto
+            } else if (s.skin === "null-signal") {
               const sheet = imgs.nullSheet;
               if (sheet.complete && sheet.naturalWidth > 0) {
                 let row = 0;
                 let col = 0;
+                // Null Signal mantém o olhar clássico original (apenas atenção/pausa de queda)
+                const nullCanGaze =
+                  (highMode === "attention" || highMode === "drop-pause") &&
+                  s.cursorScreen.active &&
+                  curDist > 28;
+
                 if (highMode === "dragging") {
                   if (s.shakeEnergy >= 44) {
                     row = 5;
@@ -1916,7 +3481,7 @@ export function PetOverlay() {
                 } else if (highMode === "dizzy") {
                   row = 5;
                   col = Math.floor(now / 260) % 2 === 0 ? 0 : 3;
-                } else if ((highMode === "attention" || highMode === "drop-pause") && s.cursorScreen.active && curDist > 28) {
+                } else if (nullCanGaze) {
                   const deg = ((Math.atan2(curDx, -curDy) * 180) / Math.PI + 360) % 360;
                   const idx = Math.round(deg / 22.5) % 16;
                   row = idx < 8 ? 9 : 10;
@@ -1925,9 +3490,11 @@ export function PetOverlay() {
                   const animKey: AnimState =
                     highMode === "pc"
                       ? "running"
-                      : highMode === "devotional"
+                      : highMode === "devotional" || highMode === "read"
                         ? "review"
                         : highMode === "walking" ||
+                            (highMode === "climb" &&
+                              (climbVisualPhase === "move-to-base" || climbVisualPhase === "walk-word")) ||
                             (highMode === "spontaneous" && s.spontaneous?.kind === "sprint") ||
                             (highMode === "mouse-steal" &&
                               (s.mouseSteal?.phase === "approach" || s.mouseSteal?.phase === "carry"))
@@ -1935,6 +3502,11 @@ export function PetOverlay() {
                             ? "running-right"
                             : "running-left"
                           : highMode === "falling" ||
+                              highMode === "throwing" ||
+                              (highMode === "climb" &&
+                                (climbVisualPhase === "climb-up" ||
+                                  climbVisualPhase === "hop-word" ||
+                                  climbVisualPhase === "descend")) ||
                               (highMode === "mouse-steal" && s.mouseSteal?.phase === "grab")
                             ? "jumping"
                             : highMode === "mouse-steal" && s.mouseSteal?.phase === "escaped"
@@ -1989,7 +3561,6 @@ export function PetOverlay() {
                 ctx.imageSmoothingQuality = "high";
 
                 if (s.dragging) {
-                  // Pivô no topo da cabeça com folga garantida para 0 recorte mesmo em inclinação máxima
                   const headPivotY = FLOOR_Y - 68;
                   ctx.translate(CENTER_X, headPivotY);
                   ctx.rotate(s.tilt);
@@ -2007,67 +3578,84 @@ export function PetOverlay() {
 
                 drawMovFrame(ctx, movImg, sx, sy, offsetX, effHeadY);
 
-                // Olhos em espiral girando dentro das órbitas exatas quando fica tonto
                 if (paintDizzyEyes && frameIndex === MOV_POSE.idle) {
                   paintMovDizzyEyes(ctx, outfitMeta.eyes, timeSec, useBands ? offsetX : 0, useBands ? effHeadY : 0);
                 }
 
                 ctx.restore();
-
-                // 5) Camadas frontais dos cenários (escrivaninha+notebook, Bíblia devocional, cobertor+Zzz, plaquinha estudo)
-                if (showPcScene) {
-                  drawDeskAndLaptop(ctx, CENTER_X, FLOOR_Y, resolvedOutfit, timeSec);
-                } else if (showDevotionalScene) {
-                  drawDevotionalScene(ctx, CENTER_X, FLOOR_Y, timeSec);
-                } else if (showBedScene) {
-                  drawBedFront(ctx, CENTER_X, FLOOR_Y, resolvedOutfit, timeSec);
-                } else if (showStudyScene) {
-                  drawStudyScene(
-                    ctx,
-                    CENTER_X,
-                    FLOOR_Y,
-                    resolvedOutfit,
-                    getStudyElapsedSec(s.studyTimer),
-                    !s.studyTimer.running,
-                    timeSec
-                  );
-                }
-
-                // 6) Efeitos sobre a cabeça (gotas de suor ao chacoalhar + estrelinhas de tontura)
-                if (sweatIntensity > 0.05) {
-                  drawSweatDrops(ctx, CENTER_X, FLOOR_Y - 76, timeSec, sweatIntensity);
-                }
-                if (paintDizzyEyes) {
-                  drawDizzyOrbitStars(ctx, CENTER_X, FLOOR_Y - 84, timeSec, dizzyIntensity, outfitMeta.accentColor);
-                }
               }
             }
 
-            // Se Null Signal estiver em modo fixo, desenha também os props frontais + efeitos!
-            if (s.skin === "null-signal") {
-              if (showPcScene) {
-                drawDeskAndLaptop(ctx, CENTER_X, FLOOR_Y, resolvedOutfit, timeSec);
-              } else if (showDevotionalScene) {
-                drawDevotionalScene(ctx, CENTER_X, FLOOR_Y, timeSec);
-              } else if (showBedScene) {
-                drawBedFront(ctx, CENTER_X, FLOOR_Y, resolvedOutfit, timeSec);
-              } else if (showStudyScene) {
-                drawStudyScene(
-                  ctx,
-                  CENTER_X,
-                  FLOOR_Y,
-                  resolvedOutfit,
-                  getStudyElapsedSec(s.studyTimer),
-                  !s.studyTimer.running,
-                  timeSec
-                );
-              }
-              if (sweatIntensity > 0.05) {
-                drawSweatDrops(ctx, CENTER_X, FLOOR_Y - 76, timeSec, sweatIntensity);
-              }
+            // 5) Camadas frontais dos cenários fixos e da rotina viva (para TODAS as skins!)
+            if (showPcScene) {
+              drawDeskAndLaptop(ctx, CENTER_X, FLOOR_Y, resolvedOutfit, timeSec);
+            } else if (showDevotionalScene) {
+              drawDevotionalScene(ctx, CENTER_X, FLOOR_Y, timeSec);
+            } else if (showBedScene) {
+              drawBedFront(ctx, CENTER_X, FLOOR_Y, resolvedOutfit, timeSec);
+            } else if (showStudyScene) {
+              drawStudyScene(
+                ctx,
+                CENTER_X,
+                FLOOR_Y,
+                resolvedOutfit,
+                getStudyElapsedSec(s.studyTimer),
+                !s.studyTimer.running,
+                timeSec
+              );
+            } else if (showYawnScene && s.skin !== "null-signal") {
+              drawYawnBubble(ctx, CENTER_X, FLOOR_Y, timeSec);
+            } else if (showMusicScene) {
+              drawMusicScene(ctx, CENTER_X, FLOOR_Y, resolvedOutfit, timeSec, {
+                bodyShiftX: localXShift,
+                bodyShiftY: localYShift - localLiftPx,
+                headOffsetX: headX * MOV_SCALE,
+                headOffsetY: headY * MOV_SCALE,
+                tilt: s.tilt,
+                scaleX: s.scaleX,
+                scaleY: s.scaleY,
+                isNullSignal: s.skin === "null-signal"
+              });
+            }
+            // (drink / read / biceps / pushup / ledge-sit / wall-climb já foram desenhados completos e riggados no passo 4)
+
+            // 5.5) Efeitos de escalada (palavras/bordas/pezinhos balançando/pulo) e troca de roupa
+            if (highMode === "climb" && climbVisualPhase) {
+              drawClimbEffects(ctx, {
+                cx: CENTER_X + localXShift,
+                floorY: FLOOR_Y,
+                outfit: resolvedOutfit,
+                phase: climbVisualPhase,
+                timeSec,
+                dir: climbDir,
+                wallSide: climbWallSide,
+                liftPx: localLiftPx,
+                label: climbLabel,
+                landFlash: climbLandFlash,
+                showDanglingFeet: climbVisualPhase === "ledge-sit" && riggedKind !== "ledge-sit",
+                isNullSignal: s.skin === "null-signal"
+              });
+            }
+            if (showWardrobeSparkle) {
+              drawWardrobeSparkle(ctx, CENTER_X, FLOOR_Y, wardrobeSparkleOutfit, wardrobeSparkleProgress);
             }
 
-            // 6.5) Animação do mouse roubado na mão / debaixo do braço (tanto Mini-vnz1nxz quanto Null Signal)
+            // 6) Efeitos sobre a cabeça (gotas de suor ao chacoalhar + estrelinhas de tontura)
+            if (sweatIntensity > 0.05) {
+              drawSweatDrops(ctx, CENTER_X, FLOOR_Y - 76, timeSec, sweatIntensity);
+            }
+            if (paintDizzyEyes && s.skin !== "null-signal") {
+              drawDizzyOrbitStars(
+                ctx,
+                CENTER_X,
+                FLOOR_Y - 84,
+                timeSec,
+                dizzyIntensity,
+                MOV_OUTFIT_META[resolvedOutfit].accentColor
+              );
+            }
+
+            // 6.5) Animação do mouse roubado na mão / debaixo do braço
             if (
               highMode === "mouse-steal" &&
               s.mouseSteal &&
@@ -2093,7 +3681,7 @@ export function PetOverlay() {
               });
             }
 
-            // 7) Coraçõezinhos flutuando do carinho na cabeça
+            // 7) Coraçõezinhos flutuando do carinho na cabeça / celebrações
             for (const h of s.hearts) {
               if (h.life <= 0) continue;
               const t = h.life / h.maxLife;
@@ -2114,7 +3702,6 @@ export function PetOverlay() {
   const triggerAttention = (screenX: number, screenY: number, userMoved = false) => {
     const s = stateRef.current;
     const now = performance.now();
-    // Durante o carry sintético (ydotool), não contamina movedAt com eventos DOM do próprio ponteiro arrastado
     if (s.mouseSteal?.carryActiveInMain) {
       s.cursorScreen = { x: screenX, y: screenY, active: true, movedAt: s.cursorScreen.movedAt };
       return;
@@ -2132,6 +3719,9 @@ export function PetOverlay() {
 
     if (
       !s.dragging &&
+      !s.throwState &&
+      !s.climb &&
+      s.routine.active === "none" &&
       s.activity === "walk" &&
       s.serverOverride === "idle" &&
       !s.mouseSteal &&
@@ -2152,10 +3742,12 @@ export function PetOverlay() {
     const s = stateRef.current;
     if (
       s.dragging ||
+      s.throwState ||
       s.serverOverride !== "idle" ||
       s.mouseSteal ||
       s.activity === "bed" ||
       s.activity === "prayer" ||
+      s.routine.active === "pushup" ||
       now < s.dizzyUntil ||
       now < s.recoverUntil ||
       now < s.pettingCooldownUntil
@@ -2211,7 +3803,7 @@ export function PetOverlay() {
           s.mouseHoverAboveMs = 0;
           triggerSquash(1.09, 0.92);
           spawnPetHearts(3);
-          showTempBubble("Hehe, valeu!", 2200);
+          showTempBubble(`Hehe, valeu ${s.identity.userName}!`, 2200);
         }
       }
     }
@@ -2255,6 +3847,13 @@ export function PetOverlay() {
     s.dizzyUntil = 0;
     s.recoverUntil = 0;
     s.spontaneous = null;
+    s.throwState = null;
+    s.climb = null;
+    s.climbFetching = false;
+    s.climbReqSeq += 1;
+    if (s.routine.active !== "none") {
+      s.routine = cancelRoutineAction(s.routine, now, 28_000);
+    }
     if (s.mouseSteal?.carryActiveInMain) {
       window.nullDot?.mouseCarry?.({ action: "stop" });
     }
@@ -2264,6 +3863,31 @@ export function PetOverlay() {
     s.cursorScreen = { x: e.screenX, y: e.screenY, active: true, movedAt: Date.now() };
     window.nullDot?.anchorCursor(e.screenX, e.screenY);
     triggerSquash(0.93, 1.08);
+
+    // Refresh leve de plataformas (AT-SPI, zero screenshot) se cache estiver antigo, para pouso pós-arremesso!
+    if (
+      s.climbEnabled &&
+      !s.isFullscreen &&
+      s.activity === "walk" &&
+      (!s.lastScreen || Date.now() - s.lastScreen.capturedAt > 45_000)
+    ) {
+      const disp = findDisplayForWalkX(s.displays, s.winX + WIN_W / 2, s.winY + WIN_H / 2);
+      void apiFetch<ScreenContextSnapshot>("/api/pet/sense-screen", {
+        method: "POST",
+        body: JSON.stringify({
+          force: false,
+          excludeRect: { x: Math.round(s.winX), y: Math.round(s.winY), w: WIN_W, h: WIN_H },
+          monitorBounds: { x: Math.round(disp.x), y: Math.round(disp.y), w: Math.round(disp.width), h: Math.round(disp.height) },
+          maxPlatforms: 32
+        })
+      })
+        .then((snap) => {
+          if (snap.platforms.length > 0) {
+            stateRef.current.lastScreen = snap;
+          }
+        })
+        .catch(() => {});
+    }
 
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -2300,7 +3924,7 @@ export function PetOverlay() {
     if (!s.didDragMove && Math.hypot(e.screenX - s.dragStartScreenX, e.screenY - s.dragStartScreenY) > 6) {
       s.didDragMove = true;
       s.dragSpeechTier = 0;
-      showTempBubble("Opa!", 1200);
+      showTempBubble("Opa!", 1200, { replacePrompt: true });
     }
 
     const dtMs = Math.max(4, now - s.lastDragTime);
@@ -2322,13 +3946,12 @@ export function PetOverlay() {
     s.shakeEnergy = Math.min(100, s.shakeEnergy + gain);
     s.peakShake = Math.max(s.peakShake, s.shakeEnergy);
 
-    // Reações graduais ao balançar/chacoalhar
     if (s.shakeEnergy >= 44 && s.dragSpeechTier < 2) {
       s.dragSpeechTier = 2;
-      showTempBubble("Eitaa!! Paraa!", 1700);
+      showTempBubble("Eitaa!! Paraa!", 1700, { replacePrompt: true });
     } else if (s.shakeEnergy >= 18 && s.dragSpeechTier < 1) {
       s.dragSpeechTier = 1;
-      showTempBubble("Ei, devagar!", 1500);
+      showTempBubble("Ei, devagar!", 1500, { replacePrompt: true });
     }
 
     s.lastDragX = e.screenX;
@@ -2368,17 +3991,36 @@ export function PetOverlay() {
       s.attentionUntil = 0;
       const disp = findDisplayForWalkX(s.displays, s.winX + WIN_W / 2, s.winY + WIN_H / 2);
       const groundY = disp.y + disp.height - WIN_H;
+      const liftAboveGround = Math.max(0, groundY - s.winY);
       const wasShakenHard = s.peakShake >= 38;
-      const highDrop = groundY - s.winY > 65;
+      const highDrop = liftAboveGround > 65;
       const dizzyMs = Math.round(2500 + Math.min(2500, s.peakShake * 28));
 
       if (s.activity === "walk") {
-        if (Math.abs(s.winY - groundY) > 10) {
+        // Física de arremesso com inércia, quique nas bordas/teto e pouso na barra OU em plataformas!
+        if (shouldStartThrow(s.dragVx, s.dragVy, liftAboveGround)) {
+          s.throwState = createThrowPhysics(s.winX, s.winY, s.dragVx, s.dragVy);
+          s.returningToBar = false;
+          s.dropWaitUntil = 0;
+          s.fallVy = 0;
+          s.pendingDizzyMs = s.peakShake >= 26 ? dizzyMs : 0;
+          s.lastThrowBounceSpeechAt = 0;
+          triggerSquash(0.9, 1.12);
+          spawnDust(5, -Math.sign(s.dragVx || 1) * 28, "rgba(56, 189, 248, 0.72)");
+          const line = pickContextualLine({
+            context: "throw-launch",
+            userName: s.identity.userName,
+            petName: s.identity.petName,
+            lastLine: s.lastChatLine
+          });
+          s.lastChatLine = line;
+          showTempBubble(line, 1800, { replacePrompt: true });
+        } else if (Math.abs(s.winY - groundY) > 10) {
           s.dropWaitUntil = now + (wasShakenHard ? DROP_PAUSE_SHAKEN_MS : DROP_PAUSE_NORMAL_MS);
           s.returningToBar = true;
           s.fallVy = 80;
           s.pendingDizzyMs = s.peakShake >= 18 || highDrop ? dizzyMs : 0;
-          showTempBubble("Whoa!", 1500);
+          showTempBubble("Whoa!", 1500, { replacePrompt: true });
         } else {
           s.winY = groundY;
           s.returningToBar = false;
@@ -2390,7 +4032,7 @@ export function PetOverlay() {
             s.recoverStartAt = s.dizzyUntil;
             s.recoverUntil = s.dizzyUntil + 1050;
             s.recoverAnnounced = false;
-            showTempBubble("Tô vendo estrelinhas...", Math.min(2800, dizzyMs));
+            showTempBubble("Tô vendo estrelinhas...", Math.min(2800, dizzyMs), { replacePrompt: true });
           }
         }
       } else {
@@ -2401,7 +4043,7 @@ export function PetOverlay() {
           s.recoverStartAt = s.dizzyUntil;
           s.recoverUntil = s.dizzyUntil + 1050;
           s.recoverAnnounced = false;
-          showTempBubble("Tô vendo estrelinhas...", Math.min(2800, dizzyMs));
+          showTempBubble("Tô vendo estrelinhas...", Math.min(2800, dizzyMs), { replacePrompt: true });
         }
       }
     } else {
@@ -2414,7 +4056,6 @@ export function PetOverlay() {
           clickTimerRef.current = null;
           const cur = stateRef.current;
           if (cur.activity === "study") {
-            // No Modo Estudo, 1 clique pausa/continua o cronômetro sem sair do foco!
             void apiFetch<{ studyTimer: StudyTimerState }>("/api/pet/study", {
               method: "POST",
               body: JSON.stringify({ action: "toggle" })
@@ -2423,12 +4064,13 @@ export function PetOverlay() {
                 cur.studyTimer = res.studyTimer;
                 triggerSquash(1.09, 0.91);
                 const clock = formatStudyClock(getStudyElapsedSec(res.studyTimer));
-                showTempBubble(res.studyTimer.running ? `Foco retomado! (${clock})` : `Pausado em ${clock}`, 2000);
+                showTempBubble(res.studyTimer.running ? `Foco retomado! (${clock})` : `Pausado em ${clock}`, 2000, {
+                  replacePrompt: true
+                });
               })
               .catch(() => {});
             return;
           }
-          // 1 clique alterna rápido: qualquer modo fixo -> walk; walk -> trava em pc onde clicou!
           const nextActivity: PetActivity = cur.activity === "walk" ? "pc" : "walk";
           applyActivity(nextActivity, { announce: true, syncServer: true });
         }, 230);
@@ -2446,20 +4088,74 @@ export function PetOverlay() {
       onPointerCancel={finishDragOrClick}
       onContextMenu={(e) => e.preventDefault()}
     >
-      {bubble && (
-        <button
-          type="button"
-          title="Clique para abrir o chat"
+      {activePrompt ? (
+        <div
+          ref={bubbleBoxRef}
           onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => {
-            e.stopPropagation();
-            window.nullDot?.openPanel();
-          }}
-          className="pointer-events-auto absolute top-1 left-1/2 z-10 w-max max-w-[140px] -translate-x-1/2 cursor-pointer rounded-lg border border-cyan-400/65 bg-[#0c0e14]/95 px-2 py-1 text-center font-crt text-[10px] leading-tight whitespace-normal break-words text-zinc-100 shadow-lg transition-colors hover:border-cyan-300 hover:bg-[#141826]"
+          onClick={(e) => e.stopPropagation()}
+          className="pointer-events-auto absolute top-0.5 left-1/2 z-20 w-[142px] -translate-x-1/2 rounded-lg border border-cyan-400/75 bg-[#0b0e16]/96 px-1.5 py-1 text-center font-crt text-[9px] leading-[1.15] text-zinc-100 shadow-lg"
         >
-          <span className="mr-1 inline-block h-1.5 w-1.5 rounded-full bg-cyan-400 align-middle" />
-          {bubble}
-        </button>
+          <div className="flex items-start justify-between gap-1">
+            <p className="flex-1 whitespace-normal break-words text-left">
+              <span className="mr-1 inline-block h-1.5 w-1.5 rounded-full bg-cyan-400 align-middle" />
+              {activePrompt.question}
+            </p>
+            <button
+              type="button"
+              aria-label="Fechar"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                clearPromptSynced();
+              }}
+              className="shrink-0 cursor-pointer px-0.5 text-[9px] leading-none text-zinc-400 hover:text-zinc-100"
+            >
+              ×
+            </button>
+          </div>
+          <div className="mt-1 flex flex-wrap items-center justify-center gap-1">
+            {activePrompt.options.map((opt) => {
+              const toneCls =
+                opt.tone === "positive"
+                  ? "border-emerald-400/75 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/35"
+                  : opt.tone === "primary"
+                    ? "border-cyan-400/80 bg-cyan-500/20 text-cyan-100 hover:bg-cyan-500/35"
+                    : "border-zinc-500/70 bg-zinc-800/90 text-zinc-200 hover:bg-zinc-700/90";
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handlePromptOptionClick(activePrompt, opt);
+                  }}
+                  className={`cursor-pointer rounded border px-1.5 py-[2px] text-[8.5px] leading-none font-medium transition-colors ${toneCls}`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : (
+        bubble && (
+          <div ref={bubbleBoxRef} className="pointer-events-none absolute top-1 left-1/2 z-10 w-max max-w-[140px] -translate-x-1/2">
+            <button
+              type="button"
+              title="Clique para abrir o chat"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                window.nullDot?.openPanel();
+              }}
+              className="pointer-events-auto block w-full cursor-pointer rounded-lg border border-cyan-400/65 bg-[#0c0e14]/95 px-2 py-1 text-center font-crt text-[10px] leading-tight whitespace-normal break-words text-zinc-100 shadow-lg transition-colors hover:border-cyan-300 hover:bg-[#141826]"
+            >
+              <span className="mr-1 inline-block h-1.5 w-1.5 rounded-full bg-cyan-400 align-middle" />
+              {bubble}
+            </button>
+          </div>
+        )
       )}
       <canvas
         ref={canvasRef}

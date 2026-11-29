@@ -36,6 +36,7 @@ cp -a "${PROJECT_DIR}/node_modules/electron/dist/." "${RUNTIME_DIR}/"
 # Arquivos da aplicação compilada
 cp -a "${PROJECT_DIR}/dist" "${APP_DIR}/dist"
 cp -a "${PROJECT_DIR}/dist-electron" "${APP_DIR}/dist-electron"
+install -Dm0644 "${PROJECT_DIR}/server/agent/desktopSession.py" "${APP_DIR}/server/agent/desktopSession.py"
 cp -a "${PROJECT_DIR}/electron/preload.cjs" "${APP_DIR}/electron/preload.cjs"
 cp -a "${PROJECT_DIR}/package.json" "${APP_DIR}/package.json"
 

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DATA_DIR, getConfig } from "../db.js";
 import { eventBus } from "../events.js";
-import type { ChatMessage, LLMResponse } from "./types.js";
+import type { ChatMessage, LLMResponse, StreamCallback } from "./types.js";
 
 export const BONSAI_DIR = path.join(DATA_DIR, "bonsai");
 export const BONSAI_BIN_DIR = path.join(BONSAI_DIR, "bin", "current");
@@ -271,9 +271,13 @@ function shouldEnableThinking(messages: ChatMessage[], mode: "auto" | "on" | "of
   if (mode === "off") return false;
 
   const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
-  // Na consolidação pós-ferramenta, só ativa thinking se o comando realmente falhou com código != 0
+  // Retry interno de sistema deve ser rápido e obediente sem gastar thinking
+  if (lastUser.startsWith("[SISTEMA]")) {
+    return false;
+  }
+  // Na consolidação pós-ferramenta, ativa thinking se houve erro, ausência ou ambiguidade para o modelo se recuperar
   if (lastUser.startsWith("[RESULTADO DA FERRAMENTA")) {
-    return /^\[RESULTADO DA FERRAMENTA [^\]]+\]\s*\[exit [1-9]\d*\]/i.test(lastUser);
+    return /(?:\[exit [1-9]\d*\]|\bErro:|N[aã]o encontrei|N[aã]o consegui|Encontrei mais de um)/i.test(lastUser);
   }
   if (lastUser.length > 160) return true;
   return /(bug|consert|arrum|trav|lent|por que|porque|analis|script|código|codigo|crie um|refator|corrig|diagnostic|erro)/i.test(
@@ -288,7 +292,8 @@ function stripResidualThinkTags(text: string): string {
 async function requestBonsaiCompletion(
   model: string,
   formattedMessages: unknown[],
-  enableThinking: boolean
+  enableThinking: boolean,
+  onStream?: StreamCallback
 ): Promise<{ content: string; reasoning?: string }> {
   // Perfis oficiais de amostragem da PrismML para Qwen3.5 / Ternary-Bonsai-2-9B
   const sampling = enableThinking
@@ -313,6 +318,7 @@ async function requestBonsaiCompletion(
         max_tokens: 2048
       };
 
+  const useStream = Boolean(onStream);
   const res = await fetch(`http://127.0.0.1:${BONSAI_PORT}/v1/chat/completions`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -320,6 +326,8 @@ async function requestBonsaiCompletion(
       model,
       messages: formattedMessages,
       ...sampling,
+      stream: useStream,
+      ...(useStream ? { stream_options: { include_usage: true } } : {}),
       chat_template_kwargs: { enable_thinking: enableThinking }
     })
   });
@@ -329,24 +337,147 @@ async function requestBonsaiCompletion(
     throw new Error(`[bonsai-local] HTTP ${res.status}: ${errText.slice(0, 400)}`);
   }
 
-  const data = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string; reasoning_content?: string } }>;
-    timings?: { predicted_per_second?: number };
-  };
+  const contentType = res.headers.get("content-type") ?? "";
+  if (!useStream || !contentType.includes("text/event-stream") || !res.body) {
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string; reasoning_content?: string } }>;
+      timings?: { predicted_per_second?: number };
+    };
 
-  if (typeof data.timings?.predicted_per_second === "number" && data.timings.predicted_per_second > 0) {
-    lastTokPerSec = Math.round(data.timings.predicted_per_second * 10) / 10;
+    if (typeof data.timings?.predicted_per_second === "number" && data.timings.predicted_per_second > 0) {
+      lastTokPerSec = Math.round(data.timings.predicted_per_second * 10) / 10;
+      broadcastStatus();
+    }
+
+    const msg = data.choices?.[0]?.message;
+    const content = stripResidualThinkTags(msg?.content ?? "");
+    const reasoning = msg?.reasoning_content?.trim() || undefined;
+    if (onStream) {
+      if (reasoning) onStream({ reasoning });
+      if (content) onStream({ content });
+    }
+    return { content, reasoning };
   }
 
-  const msg = data.choices?.[0]?.message;
-  const content = stripResidualThinkTags(msg?.content ?? "");
-  const reasoning = msg?.reasoning_content?.trim() || undefined;
+  // Leitura SSE em tempo real do llama-server
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let rawContent = "";
+  let reasoningAcc = "";
+  let inInlineThink = false;
+  let firstTokenAt: number | null = null;
+  let completionTokens = 0;
+  let gotOfficialTps = false;
+
+  const processLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:")) return;
+    const payload = trimmed.slice(5).trim();
+    if (!payload || payload === "[DONE]") return;
+
+    try {
+      const chunk = JSON.parse(payload) as {
+        choices?: Array<{ delta?: { content?: string; reasoning_content?: string } }>;
+        timings?: { predicted_per_second?: number };
+        usage?: { completion_tokens?: number };
+      };
+
+      if (typeof chunk.timings?.predicted_per_second === "number" && chunk.timings.predicted_per_second > 0) {
+        lastTokPerSec = Math.round(chunk.timings.predicted_per_second * 10) / 10;
+        gotOfficialTps = true;
+      }
+      if (typeof chunk.usage?.completion_tokens === "number" && chunk.usage.completion_tokens > 0) {
+        completionTokens = chunk.usage.completion_tokens;
+      }
+
+      const delta = chunk.choices?.[0]?.delta;
+      if (!delta) return;
+
+      if (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) {
+        if (firstTokenAt === null) firstTokenAt = Date.now();
+        reasoningAcc += delta.reasoning_content;
+        onStream?.({ reasoning: delta.reasoning_content });
+      }
+
+      if (typeof delta.content === "string" && delta.content.length > 0) {
+        if (firstTokenAt === null) firstTokenAt = Date.now();
+        rawContent += delta.content;
+
+        // Trata possível tag <think> inline caso o template não separe em reasoning_content
+        let piece = delta.content;
+        while (piece.length > 0) {
+          if (inInlineThink) {
+            const closeIdx = piece.indexOf("</think>");
+            if (closeIdx === -1) {
+              reasoningAcc += piece;
+              onStream?.({ reasoning: piece });
+              break;
+            }
+            const thinkPart = piece.slice(0, closeIdx);
+            if (thinkPart) {
+              reasoningAcc += thinkPart;
+              onStream?.({ reasoning: thinkPart });
+            }
+            inInlineThink = false;
+            piece = piece.slice(closeIdx + "</think>".length);
+          } else {
+            const openIdx = piece.indexOf("<think>");
+            if (openIdx === -1) {
+              onStream?.({ content: piece });
+              break;
+            }
+            const before = piece.slice(0, openIdx);
+            if (before) onStream?.({ content: before });
+            inInlineThink = true;
+            piece = piece.slice(openIdx + "<think>".length);
+          }
+        }
+      }
+    } catch {
+      // ignora chunk JSON incompleto/keepalive
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        processLine(line);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const line of buffer.split("\n")) {
+        processLine(line);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (!gotOfficialTps && completionTokens > 4 && firstTokenAt !== null) {
+    const elapsedSec = Math.max(0.1, (Date.now() - firstTokenAt) / 1000);
+    lastTokPerSec = Math.round((completionTokens / elapsedSec) * 10) / 10;
+  }
+  if (lastTokPerSec !== null) {
+    broadcastStatus();
+  }
+
+  const content = stripResidualThinkTags(rawContent);
+  const reasoning = reasoningAcc.trim() || undefined;
   return { content, reasoning };
 }
 
 export async function callBonsaiLocal(params: {
   model?: string;
   messages: ChatMessage[];
+  onStream?: StreamCallback;
+  forceThinking?: boolean;
 }): Promise<LLMResponse & { reasoning?: string }> {
   const cfg = getConfig();
   const hasImage = params.messages.some((m) => Boolean(m.imageBase64));
@@ -358,7 +489,10 @@ export async function callBonsaiLocal(params: {
     await ensureBonsaiAwake(hasImage);
     eventBus.setPetState("running", "Pensando offline...");
 
-    const enableThinking = shouldEnableThinking(params.messages, cfg.bonsaiThinking);
+    const enableThinking =
+      params.forceThinking !== undefined
+        ? params.forceThinking
+        : shouldEnableThinking(params.messages, cfg.bonsaiThinking);
 
     const formattedMessages = params.messages.map((m) => {
       if (m.imageBase64 && m.role === "user") {
@@ -377,11 +511,11 @@ export async function callBonsaiLocal(params: {
     });
 
     const targetModel = params.model || BONSAI_MODEL_ID;
-    let out = await requestBonsaiCompletion(targetModel, formattedMessages, enableThinking);
+    let out = await requestBonsaiCompletion(targetModel, formattedMessages, enableThinking, params.onStream);
 
     // Fallback de segurança caso o orçamento de thinking esgote sem emitir resposta final
     if (!out.content && enableThinking) {
-      const retry = await requestBonsaiCompletion(targetModel, formattedMessages, false);
+      const retry = await requestBonsaiCompletion(targetModel, formattedMessages, false, params.onStream);
       out = { content: retry.content, reasoning: out.reasoning };
     }
 

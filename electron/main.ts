@@ -1,11 +1,25 @@
-import { app, BrowserWindow, globalShortcut, ipcMain, Menu, nativeImage, screen, Tray, type MenuItemConstructorOptions } from "electron";
-import { execFile } from "node:child_process";
+import {
+  app,
+  BrowserWindow,
+  globalShortcut,
+  ipcMain,
+  Menu,
+  nativeImage,
+  powerMonitor,
+  screen,
+  shell,
+  Tray,
+  type MenuItemConstructorOptions
+} from "electron";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { getYdotoolSocketPath } from "../server/agent/ydotool.js";
 import { SERVER_PORT, startDotServer, type StartedServer } from "../server/index.js";
 import { getConfig, saveConfig, type ModelConfig, type PetActivity } from "../server/db.js";
-import { eventBus, type AgentEvent } from "../server/events.js";
+import { eventBus, type AgentEvent, type PetRoutineAction } from "../server/events.js";
+import { getPetIdentity } from "../server/pet/taskhubBridge.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, "../..");
@@ -31,10 +45,19 @@ let panelWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let cursorTimer: NodeJS.Timeout | null = null;
 let mouseRescanTimer: NodeJS.Timeout | null = null;
+let mutterIdleTimer: NodeJS.Timeout | null = null;
+let mutterIdleMs: number | null = null;
+let mutterIdleFetchedAt = 0;
+let mutterIdleInFlight = false;
+let lastEmittedIdleSec = -1;
 const inputStreams = new Map<string, fs.ReadStream>();
 let isQuitting = false;
 let lastMouseNudgeAt = 0;
 let lastInputShapeKey = "";
+let shapeHelperProc: ChildProcess | null = null;
+let shapeHelperBackoffUntil = 0;
+let shapeFallbackInFlight = false;
+let routineActionSeq = 0;
 let onBusEvent: ((evt: AgentEvent) => void) | null = null;
 
 // Controle de "roubo/fuga" do mouse: separa input físico real do usuário do virtual ydotoold
@@ -87,14 +110,6 @@ function clampToDesktop(x: number, y: number): { x: number; y: number } {
     x: Math.max(minX, Math.min(maxX, x)),
     y: Math.max(minY, Math.min(maxY, y))
   };
-}
-
-function getYdotoolSocketPath(): string {
-  const uid = typeof process.getuid === "function" ? process.getuid() : 1000;
-  return (
-    process.env.YDOTOOL_SOCKET ||
-    path.join(process.env.XDG_RUNTIME_DIR || `/run/user/${uid}`, ".ydotool_socket")
-  );
 }
 
 function triggerMouseEscape(reason: string): void {
@@ -270,9 +285,18 @@ function isPetActivity(value: unknown): value is PetActivity {
 
 function getTimeGreeting(): string {
   const hour = new Date().getHours();
-  if (hour >= 5 && hour <= 11) return "Bom dia, vnzinxz!";
-  if (hour >= 12 && hour <= 17) return "Boa tarde, vnzinxz!";
-  return "Boa noite, vnzinxz!";
+  let userName = "vnzinxz";
+  try {
+    const identity = getPetIdentity();
+    if (identity.userName?.trim()) {
+      userName = identity.userName.trim();
+    }
+  } catch {
+    // fallback seguro
+  }
+  if (hour >= 5 && hour <= 11) return `Bom dia, ${userName}!`;
+  if (hour >= 12 && hour <= 17) return `Boa tarde, ${userName}!`;
+  return `Boa noite, ${userName}!`;
 }
 
 const X11_SKIP_TASKBAR_SCRIPT = `
@@ -339,6 +363,77 @@ finally:
     x11.XCloseDisplay(dpy)
 `;
 
+const X11_SHAPE_DAEMON_SCRIPT = `
+import ctypes, json, sys
+
+x11 = ctypes.CDLL("libX11.so.6")
+xext = ctypes.CDLL("libXext.so.6")
+
+x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+x11.XOpenDisplay.restype = ctypes.c_void_p
+x11.XFlush.argtypes = [ctypes.c_void_p]
+x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+ERROR_HANDLER_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+x11.XSetErrorHandler.argtypes = [ERROR_HANDLER_TYPE]
+x11.XSetErrorHandler.restype = ctypes.c_void_p
+
+def _ignore_x_err(_dpy, _err):
+    return 0
+
+_err_cb = ERROR_HANDLER_TYPE(_ignore_x_err)
+x11.XSetErrorHandler(_err_cb)
+
+class XRectangle(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_short),
+        ("y", ctypes.c_short),
+        ("width", ctypes.c_ushort),
+        ("height", ctypes.c_ushort),
+    ]
+
+xext.XShapeCombineRectangles.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_ulong,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(XRectangle),
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+]
+
+dpy = x11.XOpenDisplay(None)
+if not dpy:
+    sys.exit(1)
+
+try:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+            wid = int(msg["wid"])
+            rects_in = msg.get("rects") or []
+            if not rects_in:
+                continue
+            arr = (XRectangle * len(rects_in))()
+            for i, r in enumerate(rects_in):
+                arr[i].x = int(r["x"])
+                arr[i].y = int(r["y"])
+                arr[i].width = max(1, int(r["w"]))
+                arr[i].height = max(1, int(r["h"]))
+            # ShapeInput = 2, ShapeSet = 0, Unsorted = 0
+            xext.XShapeCombineRectangles(dpy, wid, 2, 0, 0, arr, len(rects_in), 0, 0)
+            x11.XFlush(dpy)
+        except Exception:
+            continue
+finally:
+    x11.XCloseDisplay(dpy)
+`;
+
 const X11_SET_INPUT_SHAPE_SCRIPT = `
 import ctypes, json, sys
 
@@ -394,6 +489,60 @@ finally:
     x11.XCloseDisplay(dpy)
 `;
 
+function ensureShapeHelper(): ChildProcess | null {
+  if (isQuitting || process.platform !== "linux") return null;
+  if (
+    shapeHelperProc &&
+    !shapeHelperProc.killed &&
+    shapeHelperProc.exitCode === null &&
+    shapeHelperProc.stdin &&
+    shapeHelperProc.stdin.writable
+  ) {
+    return shapeHelperProc;
+  }
+  if (Date.now() < shapeHelperBackoffUntil) return null;
+
+  try {
+    const proc = spawn("/usr/bin/python3", ["-u", "-c", X11_SHAPE_DAEMON_SCRIPT], {
+      stdio: ["pipe", "ignore", "ignore"],
+      env: { ...process.env, DISPLAY: process.env.DISPLAY || ":0" }
+    });
+    proc.stdin?.on("error", () => {
+      // ignora EPIPE se o helper reiniciar
+    });
+    const onDown = () => {
+      if (shapeHelperProc === proc) {
+        shapeHelperProc = null;
+        lastInputShapeKey = "";
+        shapeHelperBackoffUntil = Date.now() + 1500;
+      }
+    };
+    proc.on("error", onDown);
+    proc.on("exit", onDown);
+    shapeHelperProc = proc;
+    return proc;
+  } catch {
+    shapeHelperBackoffUntil = Date.now() + 3000;
+    return null;
+  }
+}
+
+function stopShapeHelper(): void {
+  const proc = shapeHelperProc;
+  shapeHelperProc = null;
+  if (!proc) return;
+  try {
+    proc.stdin?.end();
+  } catch {
+    // ignora
+  }
+  try {
+    proc.kill("SIGTERM");
+  } catch {
+    // ignora
+  }
+}
+
 function applyX11InputShape(
   win: BrowserWindow,
   rects: Array<{ x: number; y: number; w: number; h: number }>
@@ -413,6 +562,17 @@ function applyX11InputShape(
     const key = `${xid}:${JSON.stringify(normalized)}`;
     if (key === lastInputShapeKey) return;
     lastInputShapeKey = key;
+
+    // Caminho rápido (<1ms): processo helper python3 persistente lendo NDJSON via stdin
+    const helper = ensureShapeHelper();
+    if (helper?.stdin?.writable) {
+      helper.stdin.write(`${JSON.stringify({ wid: xid, rects: normalized })}\n`);
+      return;
+    }
+
+    // Fallback seguro sem acúmulo de processos caso o helper persistente esteja reiniciando
+    if (shapeFallbackInFlight) return;
+    shapeFallbackInFlight = true;
     execFile(
       "/usr/bin/python3",
       ["-c", X11_SET_INPUT_SHAPE_SCRIPT, `0x${xid.toString(16)}`, JSON.stringify(normalized)],
@@ -421,7 +581,7 @@ function applyX11InputShape(
         env: { ...process.env, DISPLAY: process.env.DISPLAY || ":0" }
       },
       () => {
-        // fallback silencioso se XShape não estiver disponível
+        shapeFallbackInFlight = false;
       }
     );
   } catch {
@@ -481,10 +641,67 @@ function ensureSkipTaskbar(win: BrowserWindow | null): void {
   skipTaskbarTimers.set(win, timers);
 }
 
+function startUserIdleWatcher(): void {
+  if (process.platform !== "linux") return;
+  const pollMutterIdle = () => {
+    if (isQuitting || mutterIdleInFlight) return;
+    mutterIdleInFlight = true;
+    execFile(
+      "/usr/bin/gdbus",
+      [
+        "call",
+        "--session",
+        "--dest",
+        "org.gnome.Mutter.IdleMonitor",
+        "--object-path",
+        "/org/gnome/Mutter/IdleMonitor/Core",
+        "--method",
+        "org.gnome.Mutter.IdleMonitor.GetIdletime"
+      ],
+      { timeout: 1200 },
+      (err, stdout) => {
+        mutterIdleInFlight = false;
+        if (err || !stdout) return;
+        const m = String(stdout).match(/uint64\s+(\d+)/);
+        if (m) {
+          mutterIdleMs = Number(m[1]);
+          mutterIdleFetchedAt = Date.now();
+        }
+      }
+    );
+  };
+  pollMutterIdle();
+  mutterIdleTimer = setInterval(pollMutterIdle, 2500);
+}
+
+function getUserIdleSec(now: number): number {
+  const cursorIdleSec = lastCursorMoveAt > 0 ? Math.max(0, (now - lastCursorMoveAt) / 1000) : 0;
+
+  // No GNOME Wayland, Mutter.IdleMonitor captura teclado + mouse reais de toda a sessão
+  if (mutterIdleMs !== null && now - mutterIdleFetchedAt < 10_000) {
+    const mutterSec = Math.max(0, (mutterIdleMs + (now - mutterIdleFetchedAt)) / 1000);
+    return Math.floor(Math.min(mutterSec, cursorIdleSec));
+  }
+
+  let sysIdleSec = -1;
+  try {
+    sysIdleSec = powerMonitor.getSystemIdleTime();
+  } catch {
+    sysIdleSec = -1;
+  }
+  if (sysIdleSec >= 0) {
+    if (sysIdleSec > 0) return Math.floor(Math.min(sysIdleSec, cursorIdleSec));
+    if (cursorIdleSec >= 8) return Math.floor(cursorIdleSec);
+    return 0;
+  }
+  return Math.floor(cursorIdleSec);
+}
+
 function createPetWindow(): void {
   const pt = screen.getCursorScreenPoint();
   trackedCursor = { x: pt.x, y: pt.y };
   lastX11Cursor = { x: pt.x, y: pt.y };
+  lastCursorMoveAt = Date.now();
 
   // Inicia na barra inferior do monitor principal (onde fica o dock/desktop)
   const display = screen.getPrimaryDisplay();
@@ -547,11 +764,17 @@ function createPetWindow(): void {
         trackedCursor = { x: x11Pt.x, y: x11Pt.y };
       }
     }
+    const idleSec = getUserIdleSec(now);
     petWindow.webContents.send("null-dot:cursor", {
       x: Math.round(trackedCursor.x),
       y: Math.round(trackedCursor.y),
-      movedAt: lastCursorMoveAt
+      movedAt: lastCursorMoveAt,
+      idleSec
     });
+    if (idleSec !== lastEmittedIdleSec) {
+      lastEmittedIdleSec = idleSec;
+      petWindow.webContents.send("null-dot:user-idle", { idleSec, at: now });
+    }
   }, 40);
 }
 
@@ -578,6 +801,10 @@ function createPanelWindow(): void {
   panelWindow.on("ready-to-show", () => panelWindow?.setSkipTaskbar(true));
   panelWindow.on("show", () => ensureSkipTaskbar(panelWindow));
   panelWindow.on("hide", () => panelWindow?.setSkipTaskbar(true));
+  panelWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url).catch(() => {});
+    return { action: "deny" };
+  });
 
   void panelWindow.loadURL(`${getBaseUrl()}/?view=panel`);
 
@@ -631,12 +858,47 @@ function applyStudyAction(action: "toggle" | "reset" | "stop"): void {
   refreshTrayMenu();
 }
 
-function applyPetSkin(petSkin: ModelConfig["petSkin"]): void {
-  const updated = saveConfig({ petSkin });
+function broadcastPetConfig(updated: ModelConfig): void {
   eventBus.broadcast({
     type: "pet:config",
-    payload: { petWalking: updated.petWalking, petSkin: updated.petSkin, petActivity: updated.petActivity }
+    payload: {
+      petWalking: updated.petWalking,
+      petSkin: updated.petSkin,
+      petActivity: updated.petActivity,
+      petRoutineEnabled: updated.petRoutineEnabled,
+      petClimbEnabled: updated.petClimbEnabled,
+      petTaskReminders: updated.petTaskReminders
+    }
   });
+}
+
+function applyPetSkin(petSkin: ModelConfig["petSkin"]): void {
+  const updated = saveConfig({ petSkin });
+  broadcastPetConfig(updated);
+  refreshTrayMenu();
+}
+
+function triggerPetRoutineAction(action: PetRoutineAction, source = "menu"): void {
+  // Rotina viva e escalada são exclusivas do Mini-vnz1nxz (Automático, Digital ou Casual)
+  if (getConfig().petSkin === "null-signal") return;
+  const requestedAt = Date.now();
+  const id = `ra_${requestedAt}_${++routineActionSeq}`;
+  const payload = { id, action, source, requestedAt };
+  petWindow?.webContents.send("null-dot:pet-command", {
+    type: "routine-action",
+    action,
+    id,
+    requestedAt
+  });
+  eventBus.broadcast({ type: "pet:routine-action", payload });
+}
+
+function togglePetConfigFlag(
+  key: "petRoutineEnabled" | "petClimbEnabled" | "petTaskReminders",
+  value: boolean
+): void {
+  const updated = saveConfig({ [key]: value });
+  broadcastPetConfig(updated);
   refreshTrayMenu();
 }
 
@@ -703,7 +965,77 @@ function buildPetMenu(opts: { includeQuit: boolean; currentActivity?: PetActivit
     );
   }
 
+  const isMiniVnz = activeSkin !== "null-signal";
+
+  template.push({ type: "separator" });
+  if (!isMiniVnz) {
+    template.push({
+      label: "✨ Rotina Viva (exclusiva do Mini-vnz1nxz)",
+      enabled: false
+    });
+  }
   template.push(
+    {
+      label: "💧 Beber Água",
+      enabled: isMiniVnz,
+      click: () => triggerPetRoutineAction("drink", "menu")
+    },
+    {
+      label: "📚 Sentar e Ler",
+      enabled: isMiniVnz,
+      click: () => triggerPetRoutineAction("read", "menu")
+    },
+    {
+      label: "🎧 Ouvir Música",
+      enabled: isMiniVnz,
+      click: () => triggerPetRoutineAction("music", "menu")
+    },
+    {
+      label: "😴 Cochilar c/ Música",
+      enabled: isMiniVnz,
+      click: () => triggerPetRoutineAction("nap", "menu")
+    },
+    {
+      label: "🍿 Assistir Filme",
+      enabled: isMiniVnz,
+      click: () => triggerPetRoutineAction("watch-movie", "menu")
+    },
+    {
+      label: "💪 Bíceps",
+      enabled: isMiniVnz,
+      click: () => triggerPetRoutineAction("biceps", "menu")
+    },
+    {
+      label: "🏋️ Flexão",
+      enabled: isMiniVnz,
+      click: () => triggerPetRoutineAction("pushup", "menu")
+    },
+    {
+      label: "🧗 Escalar Tela Agora",
+      enabled: isMiniVnz,
+      click: () => triggerPetRoutineAction("climb", "menu")
+    },
+    { type: "separator" },
+    {
+      label: "Rotina Viva Automática",
+      type: "checkbox",
+      enabled: isMiniVnz,
+      checked: cfg.petRoutineEnabled !== false,
+      click: (item) => togglePetConfigFlag("petRoutineEnabled", item.checked)
+    },
+    {
+      label: "Escalar Palavras/Janelas",
+      type: "checkbox",
+      enabled: isMiniVnz,
+      checked: cfg.petClimbEnabled !== false,
+      click: (item) => togglePetConfigFlag("petClimbEnabled", item.checked)
+    },
+    {
+      label: "Lembretes do TaskHub",
+      type: "checkbox",
+      checked: cfg.petTaskReminders !== false,
+      click: (item) => togglePetConfigFlag("petTaskReminders", item.checked)
+    },
     { type: "separator" },
     {
       label: "👕 Trocar Roupa",
@@ -777,6 +1109,8 @@ app.on("second-instance", () => {
 app.whenReady().then(async () => {
   serverHandle = await startDotServer(DIST_DIR);
   startMouseDeltaWatcher();
+  startUserIdleWatcher();
+  ensureShapeHelper();
   createPetWindow();
   createPanelWindow();
   createTray();
@@ -832,6 +1166,7 @@ ipcMain.handle("null-dot:get-displays", () => {
 
 ipcMain.on("null-dot:move-pet", (_evt, pos: { x: number; y: number }) => {
   if (!petWindow || petWindow.isDestroyed()) return;
+  if (!Number.isFinite(pos?.x) || !Number.isFinite(pos?.y)) return;
   petWindow.setBounds({
     x: Math.round(pos.x),
     y: Math.round(pos.y),
@@ -995,6 +1330,8 @@ app.on("before-quit", async () => {
   mouseCarryActive = false;
   if (cursorTimer) clearInterval(cursorTimer);
   if (mouseRescanTimer) clearInterval(mouseRescanTimer);
+  if (mutterIdleTimer) clearInterval(mutterIdleTimer);
+  stopShapeHelper();
   if (onBusEvent) {
     eventBus.off("event", onBusEvent);
     onBusEvent = null;

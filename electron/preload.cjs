@@ -22,6 +22,11 @@ contextBridge.exposeInMainWorld("nullDot", {
     ipcRenderer.on("null-dot:cursor", handler);
     return () => ipcRenderer.removeListener("null-dot:cursor", handler);
   },
+  onUserIdle: (cb) => {
+    const handler = (_evt, info) => cb(info);
+    ipcRenderer.on("null-dot:user-idle", handler);
+    return () => ipcRenderer.removeListener("null-dot:user-idle", handler);
+  },
   onMouseEscaped: (cb) => {
     const handler = (_evt, payload) => cb(payload);
     ipcRenderer.on("null-dot:mouse-escaped", handler);

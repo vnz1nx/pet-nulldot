@@ -17,6 +17,25 @@ export interface PetStatusPayload {
   updatedAt: number;
 }
 
+export type PetRoutineAction =
+  | "drink"
+  | "read"
+  | "climb"
+  | "wardrobe"
+  | "yawn"
+  | "music"
+  | "biceps"
+  | "pushup"
+  | "watch-movie"
+  | "nap";
+
+export interface PetRoutineActionPayload {
+  id: string;
+  action: PetRoutineAction;
+  source?: string;
+  requestedAt: number;
+}
+
 export interface StudyTimerState {
   running: boolean;
   startedAt: number | null;
@@ -30,10 +49,16 @@ export interface AgentEvent {
     | "pet:activity"
     | "pet:study"
     | "pet:assets-synced"
+    | "pet:screen"
+    | "pet:reminder"
+    | "pet:routine-action"
     | "approval:requested"
     | "approval:resolved"
     | "agent:step"
     | "thread:updated"
+    | "memories:updated"
+    | "guidelines:updated"
+    | "chat:stream"
     | "schedule:ran"
     | "bonsai:status";
   payload: unknown;

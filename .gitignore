@@ -1,0 +1,18 @@
+node_modules/
+dist/
+dist-electron/
+release/
+.agents/
+contexto.md
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+# Asset proprietário de uso estritamente pessoal local — nunca versionar
+assets/null-signal-spritesheet.webp
+assets/icon.png
+public/assets/null-signal-spritesheet.webp
+public/assets/icon.png
+assets/mini-vnz1nxz-copia/
+acervo-personagens/

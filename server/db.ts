@@ -129,6 +129,16 @@ export interface ScheduleRecord {
   created_at: number;
 }
 
+export interface ReminderRecord {
+  id: string;
+  title: string;
+  notes: string;
+  due_at: number;
+  status: "pending" | "fired" | "done";
+  fired_at: number | null;
+  created_at: number;
+}
+
 let dbInstance: DatabaseSync | null = null;
 
 export function ensureDataDirs(): void {
@@ -208,6 +218,16 @@ export function getDb(): DatabaseSync {
       last_result TEXT,
       created_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS reminders (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      due_at INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      fired_at INTEGER,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, due_at);
   `);
   dbInstance = db;
   return db;
@@ -408,4 +428,64 @@ export function recordScheduleRun(id: string, result: string): void {
 
 export function deleteSchedule(id: string): void {
   getDb().prepare("DELETE FROM schedules WHERE id = ?").run(id);
+}
+
+export function listReminders(includeDone = false): ReminderRecord[] {
+  const sql = includeDone
+    ? "SELECT * FROM reminders ORDER BY due_at ASC LIMIT 100"
+    : "SELECT * FROM reminders WHERE status != 'done' ORDER BY due_at ASC LIMIT 100";
+  return getDb().prepare(sql).all() as unknown as ReminderRecord[];
+}
+
+export function listDueReminders(now = Date.now()): ReminderRecord[] {
+  return getDb()
+    .prepare("SELECT * FROM reminders WHERE status = 'pending' AND due_at <= ? ORDER BY due_at ASC")
+    .all(now) as unknown as ReminderRecord[];
+}
+
+export function createReminder(title: string, dueAtMs: number, notes = ""): ReminderRecord {
+  const now = Date.now();
+  const id = `rem_${crypto.randomUUID().slice(0, 10)}`;
+  const cleanTitle = title.trim() || "Lembrete";
+  const cleanNotes = notes.trim();
+  getDb()
+    .prepare(
+      "INSERT INTO reminders (id, title, notes, due_at, status, fired_at, created_at) VALUES (?, ?, ?, ?, 'pending', NULL, ?)"
+    )
+    .run(id, cleanTitle, cleanNotes, Math.round(dueAtMs), now);
+  return {
+    id,
+    title: cleanTitle,
+    notes: cleanNotes,
+    due_at: Math.round(dueAtMs),
+    status: "pending",
+    fired_at: null,
+    created_at: now
+  };
+}
+
+export function markReminderFired(id: string): void {
+  getDb().prepare("UPDATE reminders SET status = 'fired', fired_at = ? WHERE id = ?").run(Date.now(), id);
+}
+
+export function completeReminder(id: string): void {
+  getDb().prepare("UPDATE reminders SET status = 'done' WHERE id = ?").run(id);
+}
+
+export function deleteReminderByQuery(idOrQuery: string): ReminderRecord[] {
+  const q = idOrQuery.trim();
+  if (!q) return [];
+  const db = getDb();
+  const byId = db.prepare("SELECT * FROM reminders WHERE id = ?").get(q) as ReminderRecord | undefined;
+  if (byId) {
+    db.prepare("DELETE FROM reminders WHERE id = ?").run(byId.id);
+    return [byId];
+  }
+  const all = listReminders(true);
+  const needle = q.toLowerCase();
+  const matched = all.filter((r) => r.title.toLowerCase().includes(needle) || r.notes.toLowerCase().includes(needle));
+  for (const r of matched) {
+    db.prepare("DELETE FROM reminders WHERE id = ?").run(r.id);
+  }
+  return matched;
 }

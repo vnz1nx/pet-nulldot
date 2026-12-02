@@ -134,7 +134,12 @@ export function matchTaskHubControl(text: string, taskHubContext = false, now = 
   }
 }
 
-function sendCommand(command: TaskHubCommand): Promise<string> {
+export interface TaskHubControlResult {
+  ok: boolean;
+  message: string;
+}
+
+function sendCommandResult(command: TaskHubCommand): Promise<TaskHubControlResult> {
   const runtime = process.env.XDG_RUNTIME_DIR || path.join("/run/user", String(process.getuid?.()));
   const body = JSON.stringify(command);
   return new Promise((resolve, reject) => {
@@ -147,9 +152,12 @@ function sendCommand(command: TaskHubCommand): Promise<string> {
       response.on("error", reject);
       response.on("end", () => {
         try {
-          const decoded = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { message?: string };
+          const decoded = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { ok?: boolean; message?: string };
           if (typeof decoded.message !== "string") throw new Error("Resposta inválida do TaskHub.");
-          resolve(decoded.message);
+          const ok = typeof decoded.ok === "boolean"
+            ? decoded.ok
+            : (response.statusCode ?? 500) >= 200 && (response.statusCode ?? 500) < 300;
+          resolve({ ok, message: decoded.message });
         } catch (error) { reject(error); }
       });
     });
@@ -159,23 +167,34 @@ function sendCommand(command: TaskHubCommand): Promise<string> {
   });
 }
 
-export async function runTaskHubControl(command: TaskHubCommand): Promise<string> {
+export async function runTaskHubControlResult(command: TaskHubCommand): Promise<TaskHubControlResult> {
   const unavailable = (error: unknown) => ["ENOENT", "ECONNREFUSED"].includes((error as NodeJS.ErrnoException)?.code ?? "");
   try {
-    return await sendCommand(command);
+    return await sendCommandResult(command);
   } catch (error) {
-    if (!unavailable(error)) return "O TaskHub não confirmou a ação. Confira o estado da tarefa antes de repetir o pedido.";
-    if (command.action === "close" || command.action === "quit") return "Não encontrei uma instância do TaskHub com o controle local ativo.";
+    if (!unavailable(error)) return { ok: false, message: "O TaskHub não confirmou a ação. Confira o estado da tarefa antes de repetir o pedido." };
+    if (command.action === "close" || command.action === "quit") return { ok: false, message: "Não encontrei uma instância do TaskHub com o controle local ativo." };
   }
 
   const opened = await openDesktopApp("TaskHub");
-  if (!opened.startsWith("Abri ")) return opened;
+  if (!opened.startsWith("Abri ")) return { ok: false, message: opened };
   for (let attempt = 0; attempt < 20; attempt++) {
     await delay(250);
-    try { return await sendCommand(command); }
+    try { return await sendCommandResult(command); }
     catch (error) {
-      if (!unavailable(error)) return "O TaskHub não confirmou a ação. Confira o estado da tarefa antes de repetir o pedido.";
+      if (!unavailable(error)) return { ok: false, message: "O TaskHub não confirmou a ação. Confira o estado da tarefa antes de repetir o pedido." };
     }
   }
-  return "Abri o TaskHub, mas o controle local ainda não respondeu.";
+  return { ok: false, message: "Abri o TaskHub, mas o controle local ainda não respondeu." };
+}
+
+export async function runTaskHubControl(command: TaskHubCommand): Promise<string> {
+  const result = await runTaskHubControlResult(command);
+  return result.message;
+}
+
+export async function completeTaskHubTask(taskId: string): Promise<TaskHubControlResult> {
+  const cleanId = taskId.trim();
+  if (!cleanId) return { ok: false, message: "Informe o ID da tarefa para concluir no TaskHub." };
+  return runTaskHubControlResult({ action: "complete", target: cleanId });
 }

@@ -8,6 +8,7 @@ import {
   type PetContextResponse,
   type PetIdentity,
   type PetReminderAckRequest,
+  type PetReminderAckResponse,
   type PetReminderEventPayload,
   type PetRoutineAction as ApiRoutineAction,
   type PetRoutineActionPayload,
@@ -363,14 +364,15 @@ function drawMovFrame(
   offsetX: number,
   headY: number
 ): void {
+  const srcScale = movImg.naturalWidth > 0 ? movImg.naturalWidth / (MOV_CELL.columns * MOV_CELL.width) : 1;
   const useBands = Math.abs(offsetX) > 0.35 || Math.abs(headY) > 0.35;
   if (!useBands) {
     ctx.drawImage(
       movImg,
-      sx,
-      sy,
-      MOV_CELL.width,
-      MOV_CELL.height,
+      sx * srcScale,
+      sy * srcScale,
+      MOV_CELL.width * srcScale,
+      MOV_CELL.height * srcScale,
       -MOV_CELL.width / 2,
       -MOV_CELL.sole,
       MOV_CELL.width,
@@ -396,10 +398,10 @@ function drawMovFrame(
 
     ctx.drawImage(
       movImg,
-      sx,
-      sy + top,
-      MOV_CELL.width,
-      bandH + extraSrc,
+      sx * srcScale,
+      (sy + top) * srcScale,
+      MOV_CELL.width * srcScale,
+      (bandH + extraSrc) * srcScale,
       -MOV_CELL.width / 2 + offsetX * wMid,
       dy - MOV_CELL.sole,
       MOV_CELL.width,
@@ -1239,9 +1241,10 @@ export function PetOverlay() {
     clearPromptSynced();
     s.nextPromptAt = now + randRange(95_000, 155_000);
 
-    // Persiste ack/snooze apenas na memória do Null Dot (NUNCA altera taskhub.db!)
+    // Persiste ack/snooze no Null Dot e, quando action === "done", conclui a tarefa no TaskHub via socket oficial
     const ackId = opt.ackReminderId ?? (opt.ackAction ? prompt.reminderId : undefined);
     if (ackId && opt.ackAction) {
+      const removedReminder = opt.ackAction === "done" ? s.reminders.find((r) => r.id === ackId) : undefined;
       s.ackedReminderIds.add(ackId);
       if (opt.ackAction === "done") {
         s.reminders = s.reminders.filter((r) => r.id !== ackId);
@@ -1251,10 +1254,26 @@ export function PetOverlay() {
         action: opt.ackAction,
         ...(opt.ackAction === "snooze" ? { snoozeMin: 45 } : {})
       };
-      void apiFetch("/api/pet/reminder-ack", {
+      const restoreOnSyncFailure = () => {
+        if (opt.ackAction !== "done") return;
+        s.ackedReminderIds.delete(ackId);
+        if (removedReminder && !s.reminders.some((r) => r.id === ackId)) {
+          s.reminders = [removedReminder, ...s.reminders];
+        }
+        showTempBubble("Não consegui concluir no TaskHub agora — confere lá!", 3600, { replacePrompt: true });
+      };
+      void apiFetch<PetReminderAckResponse>("/api/pet/reminder-ack", {
         method: "POST",
         body: JSON.stringify(ackBody)
-      }).catch(() => {});
+      })
+        .then((res) => {
+          if (opt.ackAction === "done" && res.taskHubSynced === false) {
+            restoreOnSyncFailure();
+          }
+        })
+        .catch(() => {
+          restoreOnSyncFailure();
+        });
     }
 
     // Reação física expressiva do personagem conforme a resposta clicada!
@@ -1703,21 +1722,63 @@ export function PetOverlay() {
 
   useEffect(() => {
     const q = `?v=${assetVersion}`;
-    const imgs = {
+    type AtlasKey = "digitalMov" | "casualMov" | "digitalRotina" | "casualRotina" | "nullSheet";
+    const atlasUrls: Record<AtlasKey, string> = {
+      digitalMov: `${MOV_OUTFIT_META.digital.url}${q}`,
+      casualMov: `${MOV_OUTFIT_META.casual.url}${q}`,
+      digitalRotina: `${ROUTINE_ATLAS.urls.digital}${q}`,
+      casualRotina: `${ROUTINE_ATLAS.urls.casual}${q}`,
+      nullSheet: `./assets/null-signal-spritesheet.webp`
+    };
+    const imgs: Record<AtlasKey, HTMLImageElement> = {
       digitalMov: new Image(),
       casualMov: new Image(),
       digitalRotina: new Image(),
       casualRotina: new Image(),
       nullSheet: new Image()
     };
-    imgs.digitalMov.src = `${MOV_OUTFIT_META.digital.url}${q}`;
-    imgs.casualMov.src = `${MOV_OUTFIT_META.casual.url}${q}`;
-    imgs.digitalRotina.src = `${ROUTINE_ATLAS.urls.digital}${q}`;
-    imgs.casualRotina.src = `${ROUTINE_ATLAS.urls.casual}${q}`;
-    imgs.nullSheet.src = `./assets/null-signal-spritesheet.webp`;
+    const atlasLoaded: Record<AtlasKey, boolean> = {
+      digitalMov: false,
+      casualMov: false,
+      digitalRotina: false,
+      casualRotina: false,
+      nullSheet: false
+    };
+    const atlasLastUsed: Record<AtlasKey, number> = {
+      digitalMov: 0,
+      casualMov: 0,
+      digitalRotina: 0,
+      casualRotina: 0,
+      nullSheet: 0
+    };
+    const ATLAS_EVICT_MS = 12_000;
+    let lastEvictCheck = performance.now();
+
+    const requestAtlas = (key: AtlasKey, nowMs: number): HTMLImageElement => {
+      atlasLastUsed[key] = nowMs;
+      const img = imgs[key];
+      if (!atlasLoaded[key]) {
+        atlasLoaded[key] = true;
+        img.src = atlasUrls[key];
+      }
+      return img;
+    };
+
+    const evictUnusedAtlases = (nowMs: number, keepKeys: ReadonlySet<AtlasKey>) => {
+      if (nowMs - lastEvictCheck < 4_000) return;
+      lastEvictCheck = nowMs;
+      (Object.keys(imgs) as AtlasKey[]).forEach((key) => {
+        if (keepKeys.has(key)) return;
+        if (atlasLoaded[key] && nowMs - atlasLastUsed[key] > ATLAS_EVICT_MS) {
+          atlasLoaded[key] = false;
+          imgs[key].src = "";
+        }
+      });
+    };
 
     let rafId = 0;
     let last = performance.now();
+    let lastDrawAt = 0;
 
     const tick = (now: number) => {
       const dt = Math.min(50, Math.max(1, now - last));
@@ -3300,8 +3361,29 @@ export function PetOverlay() {
           window.nullDot?.setInputShape?.(computeInputRects(inputVisualMode, hasBubbleNow, bubbleHNow, s.dragging));
         }
 
-        // RENDERIZAÇÃO 60FPS (suporte HiDPI mantendo espaço lógico 148x148)
-        if (canvas) {
+        // FPS adaptativo: 60fps em física/arraste/escalada/partículas, 30fps caminhando/rotinas, 15fps em poses calmas
+        const needs60Fps =
+          s.dragging ||
+          s.throwState !== null ||
+          s.climb !== null ||
+          s.mouseSteal !== null ||
+          s.returningToBar ||
+          s.spontaneous !== null ||
+          s.particles.length > 0 ||
+          s.hearts.length > 0 ||
+          now < s.wardrobeSparkleUntil;
+        const needs30Fps =
+          highMode === "walking" ||
+          highMode === "attention" ||
+          s.routine.active !== "none" ||
+          highMode === "dizzy" ||
+          highMode === "recover";
+        const minDrawIntervalMs = needs60Fps ? 0 : needs30Fps ? 32 : 66;
+        const shouldDrawNow = lastDrawAt === 0 || now - lastDrawAt >= minDrawIntervalMs;
+
+        // RENDERIZAÇÃO ADAPTATIVA (suporte HiDPI mantendo espaço lógico 148x148)
+        if (canvas && shouldDrawNow) {
+          lastDrawAt = now;
           const dpr = Math.min(2, window.devicePixelRatio || 1);
           const targetW = Math.round(WIN_W * dpr);
           const targetH = Math.round(WIN_H * dpr);
@@ -3327,9 +3409,30 @@ export function PetOverlay() {
               shadowRadiusScale
             );
 
-            const riggedMovImg = resolvedOutfit === "digital" ? imgs.digitalMov : imgs.casualMov;
-            const rutinaImg = resolvedOutfit === "digital" ? imgs.digitalRotina : imgs.casualRotina;
-            const rutinaReady = isRoutineAtlasReady(rutinaImg);
+            // Carregamento sob demanda + liberação automática dos atlases fora de uso
+            const movKey: AtlasKey = resolvedOutfit === "digital" ? "digitalMov" : "casualMov";
+            const rutinaKey: AtlasKey = resolvedOutfit === "digital" ? "digitalRotina" : "casualRotina";
+            const needsRoutineAtlas =
+              s.skin !== "null-signal" &&
+              (highMode === "pushup" ||
+                highMode === "watch-movie" ||
+                highMode === "nap" ||
+                highMode === "drink" ||
+                highMode === "biceps" ||
+                highMode === "read" ||
+                highMode === "climb");
+            const activeKeys = new Set<AtlasKey>();
+            if (s.skin === "null-signal") {
+              activeKeys.add("nullSheet");
+            } else {
+              activeKeys.add(movKey);
+              if (needsRoutineAtlas) activeKeys.add(rutinaKey);
+            }
+            evictUnusedAtlases(now, activeKeys);
+
+            const riggedMovImg = s.skin === "null-signal" ? imgs[movKey] : requestAtlas(movKey, now);
+            const rutinaImg = needsRoutineAtlas ? requestAtlas(rutinaKey, now) : imgs[rutinaKey];
+            const rutinaReady = needsRoutineAtlas && isRoutineAtlasReady(rutinaImg);
 
             // 2) Camadas de fundo dos cenários (cadeira, cama-fundo, aura/oração, almofada leitura só se fallback sem atlas rotina)
             if (showPcScene) {
@@ -3457,7 +3560,7 @@ export function PetOverlay() {
             } else if (skipStandingSprite) {
               // Cena riggada ainda carregando o atlas: não desenha sprite em pé sobreposto
             } else if (s.skin === "null-signal") {
-              const sheet = imgs.nullSheet;
+              const sheet = requestAtlas("nullSheet", now);
               if (sheet.complete && sheet.naturalWidth > 0) {
                 let row = 0;
                 let col = 0;
@@ -3549,7 +3652,7 @@ export function PetOverlay() {
                 ctx.restore();
               }
             } else {
-              const movImg = resolvedOutfit === "digital" ? imgs.digitalMov : imgs.casualMov;
+              const movImg = riggedMovImg;
               const outfitMeta = MOV_OUTFIT_META[resolvedOutfit];
 
               if (movImg.complete && movImg.naturalWidth > 0) {
@@ -3696,7 +3799,12 @@ export function PetOverlay() {
     };
 
     rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
+    return () => {
+      cancelAnimationFrame(rafId);
+      (Object.keys(imgs) as AtlasKey[]).forEach((key) => {
+        imgs[key].src = "";
+      });
+    };
   }, [assetVersion]);
 
   const triggerAttention = (screenX: number, screenY: number, userMoved = false) => {

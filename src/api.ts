@@ -166,6 +166,8 @@ export interface PetReminderAckResponse {
   ackedAt: number;
   until: number;
   ackedCount: number;
+  taskHubSynced?: boolean;
+  taskHubMessage?: string;
 }
 
 export interface PetRoutineActionPayload {

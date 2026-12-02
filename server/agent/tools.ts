@@ -6,16 +6,22 @@ import { promisify } from "node:util";
 import { chromium, type Browser, type Page } from "playwright-core";
 import {
   addMemory,
+  createReminder,
   createSchedule,
   deleteMemoryByQuery,
+  deleteReminderByQuery,
   deleteSchedule,
   getConfig,
   listMemories,
+  listReminders,
   listSchedules,
-  SKILLS_DIR
+  saveConfig,
+  SKILLS_DIR,
+  type PetActivity
 } from "../db.js";
-import { eventBus } from "../events.js";
+import { eventBus, type PetRoutineAction } from "../events.js";
 import { requestApproval } from "./approvals.js";
+import { createOfflineDesign, type DesignRequest } from "./offlineDesign.js";
 import { getYdotoolSocketPath } from "./ydotool.js";
 import { BONSAI_SERVER_BIN, isBonsaiInstalled } from "../providers/bonsaiLocal.js";
 
@@ -393,44 +399,65 @@ export async function toolShellExec(command: string, cwd = os.homedir(), useSand
   return new Promise<string>((resolve) => {
     let child;
     if (bwrapPath) {
-      // Sandbox leve com bubblewrap: /usr, /lib, /bin somente leitura e $HOME montado normalmente
-      child = spawn(
-        bwrapPath,
-        [
-          "--ro-bind",
-          "/usr",
-          "/usr",
-          "--ro-bind",
-          "/bin",
-          "/bin",
-          "--ro-bind",
-          "/lib",
-          "/lib",
-          "--ro-bind-try",
-          "/lib64",
-          "/lib64",
-          "--ro-bind",
-          "/etc",
-          "/etc",
-          "--bind",
-          os.homedir(),
-          os.homedir(),
-          "--tmpfs",
-          "/tmp",
-          "--dev",
-          "/dev",
-          "--proc",
-          "/proc",
-          "--chdir",
-          workDir,
-          "bash",
-          "-lc",
-          command
-        ],
-        { env: process.env }
-      );
+      // Sandbox leve com bubblewrap: /usr, /lib, /bin, /etc e /sys somente leitura,
+      // $HOME e $XDG_RUNTIME_DIR montados (para DBus/dconf/gsettings) e GPUs NVIDIA acessíveis
+      const runtimeDir = process.env.XDG_RUNTIME_DIR?.trim();
+      const bwrapArgs = [
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--ro-bind",
+        "/bin",
+        "/bin",
+        "--ro-bind",
+        "/lib",
+        "/lib",
+        "--ro-bind-try",
+        "/lib64",
+        "/lib64",
+        "--ro-bind",
+        "/etc",
+        "/etc",
+        "--ro-bind-try",
+        "/sys",
+        "/sys",
+        "--ro-bind-try",
+        "/run/systemd/resolve",
+        "/run/systemd/resolve",
+        "--bind",
+        os.homedir(),
+        os.homedir(),
+        ...(runtimeDir && fs.existsSync(runtimeDir) ? ["--bind-try", runtimeDir, runtimeDir] : []),
+        "--tmpfs",
+        "/tmp",
+        "--dev",
+        "/dev",
+        "--dev-bind-try",
+        "/dev/nvidiactl",
+        "/dev/nvidiactl",
+        "--dev-bind-try",
+        "/dev/nvidia0",
+        "/dev/nvidia0",
+        "--dev-bind-try",
+        "/dev/nvidia-modeset",
+        "/dev/nvidia-modeset",
+        "--dev-bind-try",
+        "/dev/nvidia-uvm",
+        "/dev/nvidia-uvm",
+        "--dev-bind-try",
+        "/dev/nvidia-uvm-tools",
+        "/dev/nvidia-uvm-tools",
+        "--proc",
+        "/proc",
+        "--chdir",
+        workDir,
+        "bash",
+        "-c",
+        command
+      ];
+      child = spawn(bwrapPath, bwrapArgs, { env: process.env });
     } else {
-      child = spawn("bash", ["-lc", command], { cwd: workDir, env: process.env });
+      child = spawn("bash", ["-c", command], { cwd: workDir, env: process.env });
     }
 
     let out = "";
@@ -628,7 +655,308 @@ export async function toolDesktopInput(action: {
 
 export function toolSkillList(): string[] {
   if (!fs.existsSync(SKILLS_DIR)) return [];
-  return fs.readdirSync(SKILLS_DIR).filter((f) => f.endsWith(".md"));
+  return fs.readdirSync(SKILLS_DIR).filter((f) => f.endsWith(".md")).sort();
+}
+
+export function toolSkillSummaries(): Array<{ name: string; summary: string }> {
+  return toolSkillList().map((file) => {
+    try {
+      const content = fs.readFileSync(path.join(SKILLS_DIR, file), "utf-8");
+      const lines = content
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && !l.startsWith("---"));
+      const titleLine = lines.find((l) => l.startsWith("#"))?.replace(/^#+\s*/, "") ?? file.replace(/\.md$/, "");
+      const descLine = lines.find((l) => !l.startsWith("#") && !l.startsWith("```")) ?? "";
+      const summary = descLine ? `${titleLine} — ${descLine.slice(0, 190)}` : titleLine;
+      return { name: file, summary };
+    } catch {
+      return { name: file, summary: file.replace(/\.md$/, "") };
+    }
+  });
+}
+
+export function parseReminderDueAt(input: {
+  due_at?: string | number;
+  datetime?: string;
+  date?: string;
+  time?: string;
+  in_minutes?: number;
+  delay_minutes?: number;
+}): number | null {
+  const relMin = Number(input.in_minutes ?? input.delay_minutes);
+  if (Number.isFinite(relMin) && relMin > 0) {
+    return Date.now() + Math.round(relMin * 60_000);
+  }
+
+  if (typeof input.due_at === "number" && Number.isFinite(input.due_at) && input.due_at > 1_000_000_000_000) {
+    return input.due_at;
+  }
+
+  const combined =
+    typeof input.due_at === "string" && input.due_at.trim()
+      ? input.due_at.trim()
+      : typeof input.datetime === "string" && input.datetime.trim()
+        ? input.datetime.trim()
+        : input.date && input.time
+          ? `${input.date.trim()} ${input.time.trim()}`
+          : input.time
+            ? input.time.trim()
+            : "";
+
+  if (!combined) return null;
+
+  // Formato BR: DD/MM/YYYY HH:mm ou DD/MM HH:mm
+  const brMatch = combined.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?(?:\s+|T)(\d{1,2}):(\d{2})$/);
+  if (brMatch) {
+    const now = new Date();
+    const day = Number(brMatch[1]);
+    const month = Number(brMatch[2]) - 1;
+    let year = brMatch[3] ? Number(brMatch[3]) : now.getFullYear();
+    if (year < 100) year += 2000;
+    const hour = Number(brMatch[4]);
+    const minute = Number(brMatch[5]);
+    if (month < 0 || month > 11 || day < 1 || day > 31 || hour > 23 || minute > 59) return null;
+    const d = new Date(year, month, day, hour, minute, 0, 0);
+    if (!Number.isNaN(d.getTime()) && d.getDate() === day && d.getMonth() === month) return d.getTime();
+    return null;
+  }
+
+  // Apenas horário hoje (ou amanhã se já passou): HH:mm
+  const timeOnly = combined.match(/^(\d{1,2}):(\d{2})$/);
+  if (timeOnly) {
+    const hour = Number(timeOnly[1]);
+    const minute = Number(timeOnly[2]);
+    if (hour > 23 || minute > 59) return null;
+    const now = new Date();
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hour, minute, 0, 0);
+    if (d.getTime() <= Date.now()) {
+      d.setDate(d.getDate() + 1);
+    }
+    return d.getTime();
+  }
+
+  // ISO / YYYY-MM-DD HH:mm (valida hora 00..23 e minuto 00..59 para evitar rollover de 24:00)
+  const isoMatch = combined.match(/^(\d{4})-(\d{2})-(\d{2})(?:\s+|T)(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (isoMatch) {
+    const year = Number(isoMatch[1]);
+    const month = Number(isoMatch[2]) - 1;
+    const day = Number(isoMatch[3]);
+    const hour = Number(isoMatch[4]);
+    const minute = Number(isoMatch[5]);
+    const sec = isoMatch[6] ? Number(isoMatch[6]) : 0;
+    if (month < 0 || month > 11 || day < 1 || day > 31 || hour > 23 || minute > 59 || sec > 59) return null;
+    const d = new Date(year, month, day, hour, minute, sec, 0);
+    if (!Number.isNaN(d.getTime()) && d.getDate() === day && d.getMonth() === month) return d.getTime();
+    return null;
+  }
+
+  // Fallback para outros formatos ISO completos com timezone
+  const isoNorm = combined.replace(" ", "T");
+  const parsed = new Date(isoNorm);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.getTime();
+  }
+
+  return null;
+}
+
+const PET_ACTIVITY_LABELS: Record<PetActivity, string> = {
+  walk: "Andando livre (walk)",
+  pc: "Modo Computador (pc)",
+  devotional: "Modo Devocional (devotional)",
+  prayer: "Modo Oração (prayer)",
+  bed: "Modo Dormir/Cama (bed)",
+  study: "Modo Estudo (study)"
+};
+
+const PET_ACTIVITY_ALIASES: Record<string, PetActivity> = {
+  walk: "walk",
+  andar: "walk",
+  andando: "walk",
+  livre: "walk",
+  passear: "walk",
+  normal: "walk",
+  padrao: "walk",
+  pc: "pc",
+  computador: "pc",
+  notebook: "pc",
+  trabalhar: "pc",
+  trabalho: "pc",
+  programar: "pc",
+  codar: "pc",
+  devotional: "devotional",
+  devocional: "devotional",
+  biblia: "devotional",
+  prayer: "prayer",
+  oracao: "prayer",
+  orar: "prayer",
+  orando: "prayer",
+  reza: "prayer",
+  rezar: "prayer",
+  bed: "bed",
+  cama: "bed",
+  dormir: "bed",
+  dormindo: "bed",
+  sono: "bed",
+  descansar: "bed",
+  study: "study",
+  estudo: "study",
+  estudar: "study",
+  estudando: "study",
+  foco: "study"
+};
+
+const PET_ROUTINE_ALIASES: Record<string, PetRoutineAction> = {
+  drink: "drink",
+  beber: "drink",
+  agua: "drink",
+  cafe: "drink",
+  read: "read",
+  ler: "read",
+  leitura: "read",
+  climb: "climb",
+  escalar: "climb",
+  subir: "climb",
+  wardrobe: "wardrobe",
+  roupa: "wardrobe",
+  trocar: "wardrobe",
+  yawn: "yawn",
+  bocejar: "yawn",
+  music: "music",
+  musica: "music",
+  fone: "music",
+  biceps: "biceps",
+  haltere: "biceps",
+  treino: "biceps",
+  pushup: "pushup",
+  flexao: "pushup",
+  "watch-movie": "watch-movie",
+  filme: "watch-movie",
+  pipoca: "watch-movie",
+  nap: "nap",
+  cochilo: "nap",
+  cochilar: "nap",
+  soneca: "nap"
+};
+
+let agentRoutineActionSeq = 0;
+
+/**
+ * Controla o modo de atividade (walk/pc/devotional/prayer/bed/study), cronômetro de estudo
+ * ou ação de rotina viva do mascote Null Dot.
+ */
+export function toolPetControl(input: {
+  activity?: string;
+  action?: string;
+  study_action?: string;
+}): string {
+  const rawStudy = typeof input.study_action === "string" ? normalizeSearchToken(input.study_action).trim() : "";
+  if (rawStudy) {
+    if (rawStudy === "start" || rawStudy === "iniciar") {
+      saveConfig({ petActivity: "study" });
+      eventBus.startStudyTimer(false);
+      eventBus.broadcast({ type: "pet:activity", payload: { activity: "study" } });
+      return "Null Dot colocado em Modo Estudo (study) e cronômetro iniciado.";
+    }
+    if (rawStudy === "pause" || rawStudy === "pausar") {
+      eventBus.pauseStudyTimer();
+      return "Cronômetro de estudo do Null Dot pausado.";
+    }
+    if (rawStudy === "reset" || rawStudy === "zerar") {
+      saveConfig({ petActivity: "study" });
+      eventBus.resetStudyTimer(true);
+      eventBus.broadcast({ type: "pet:activity", payload: { activity: "study" } });
+      return "Cronômetro de estudo do Null Dot zerado e reiniciado.";
+    }
+    if (rawStudy === "stop" || rawStudy === "parar") {
+      eventBus.stopStudyTimer();
+      saveConfig({ petActivity: "walk" });
+      eventBus.broadcast({ type: "pet:activity", payload: { activity: "walk" } });
+      return "Estudo encerrado e Null Dot retornou ao modo Andando livre (walk).";
+    }
+  }
+
+  const rawActivity = typeof input.activity === "string" ? normalizeSearchToken(input.activity).trim() : "";
+  if (rawActivity) {
+    const cleanedKey = rawActivity.replace(/^modo\s+/, "").trim();
+    const resolved = PET_ACTIVITY_ALIASES[cleanedKey];
+    if (!resolved) {
+      return `Erro: modo do Null Dot desconhecido ("${input.activity}"). Modos válidos: walk (andar), pc (computador), devotional (devocional), prayer (oração), bed (dormir/cama), study (estudo).`;
+    }
+    const prevActivity = getConfig().petActivity;
+    saveConfig({ petActivity: resolved });
+    if (resolved === "study") {
+      eventBus.startStudyTimer(prevActivity !== "study" && eventBus.getStudyElapsedMs() === 0);
+    } else if (prevActivity === "study") {
+      eventBus.pauseStudyTimer();
+    }
+    eventBus.broadcast({ type: "pet:activity", payload: { activity: resolved } });
+    return `Mascote Null Dot atualizado para ${PET_ACTIVITY_LABELS[resolved]}.`;
+  }
+
+  const rawAction = typeof input.action === "string" ? normalizeSearchToken(input.action).trim() : "";
+  if (rawAction) {
+    const resolvedAction = PET_ROUTINE_ALIASES[rawAction];
+    if (!resolvedAction) {
+      return `Erro: ação de rotina desconhecida ("${input.action}"). Use: drink, read, climb, wardrobe, yawn, music, biceps, pushup, watch-movie ou nap.`;
+    }
+    const currentSkin = getConfig().petSkin;
+    if (currentSkin === "null-signal") {
+      return "Ações da rotina viva são exclusivas da skin Mini-vnz1nxz (a skin atual Null Signal permanece no modo clássico).";
+    }
+    const requestedAt = Date.now();
+    const id = `ra_agent_${requestedAt}_${++agentRoutineActionSeq}`;
+    eventBus.broadcast({
+      type: "pet:routine-action",
+      payload: { id, action: resolvedAction, source: "agent", requestedAt }
+    });
+    return `Ação "${resolvedAction}" disparada no mascote Null Dot.`;
+  }
+
+  const cur = getConfig().petActivity;
+  return `Estado atual do mascote Null Dot: ${PET_ACTIVITY_LABELS[cur]}.`;
+}
+
+/**
+ * Controla o Modo Não Perturbe nativo do Ubuntu GNOME (show-banners via gsettings/dconf).
+ */
+export async function toolSystemDnd(action: "on" | "off" | "status" | "toggle" = "status"): Promise<string> {
+  const readBanners = async (): Promise<boolean> => {
+    const { stdout } = await execFileAsync("gsettings", ["get", "org.gnome.desktop.notifications", "show-banners"], {
+      env: process.env,
+      timeout: 5000
+    });
+    return stdout.trim() === "true";
+  };
+
+  try {
+    const currentBanners = await readBanners();
+    if (action === "status") {
+      return currentBanners
+        ? "Modo Não Perturbe do Ubuntu GNOME está DESATIVADO (notificações visíveis, show-banners=true)."
+        : "Modo Não Perturbe do Ubuntu GNOME está ATIVADO (notificações silenciadas, show-banners=false).";
+    }
+
+    const targetBanners = action === "on" ? false : action === "off" ? true : !currentBanners;
+    await execFileAsync(
+      "gsettings",
+      ["set", "org.gnome.desktop.notifications", "show-banners", targetBanners ? "true" : "false"],
+      { env: process.env, timeout: 5000 }
+    );
+
+    const confirmedBanners = await readBanners();
+    if (confirmedBanners !== targetBanners) {
+      return `Erro: gsettings executou, mas show-banners permaneceu ${confirmedBanners}. Verifique o serviço dconf da sessão GNOME.`;
+    }
+
+    return confirmedBanners
+      ? "Modo Não Perturbe do Ubuntu GNOME DESATIVADO com sucesso (show-banners=true confirmado)."
+      : "Modo Não Perturbe do Ubuntu GNOME ATIVADO com sucesso (show-banners=false confirmado).";
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return `Erro ao controlar Modo Não Perturbe via gsettings: ${msg}`;
+  }
 }
 
 export function toolSkillRead(name: string): string {
@@ -670,9 +998,16 @@ export const directTools = {
   },
   memoryList: () => listMemories(50),
   skillList: toolSkillList,
+  skillSummaries: toolSkillSummaries,
   skillRead: toolSkillRead,
   skillSave: toolSkillSave,
   scheduleCreate: (name: string, cronExpr: string, prompt: string) => createSchedule(name, cronExpr, prompt),
   scheduleList: () => listSchedules(),
-  scheduleDelete: (id: string) => deleteSchedule(id)
+  scheduleDelete: (id: string) => deleteSchedule(id),
+  reminderCreate: (title: string, dueAtMs: number, notes = "") => createReminder(title, dueAtMs, notes),
+  reminderList: (includeDone = false) => listReminders(includeDone),
+  reminderDelete: (idOrQuery: string) => deleteReminderByQuery(idOrQuery),
+  petControl: toolPetControl,
+  systemDnd: toolSystemDnd,
+  designCreate: (req: DesignRequest) => createOfflineDesign(req)
 };

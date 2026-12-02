@@ -1978,6 +1978,11 @@ function getMaskCanvas(): HTMLCanvasElement | null {
   return cachedMaskCanvas;
 }
 
+function getMovAtlasScale(movImg: HTMLImageElement): number {
+  const baseWidth = MOV_CELL.columns * MOV_CELL.width;
+  return movImg.naturalWidth > 0 ? movImg.naturalWidth / baseWidth : 1;
+}
+
 function drawCellWithHeadBands(
   ctx: CanvasRenderingContext2D,
   movImg: HTMLImageElement,
@@ -1988,9 +1993,20 @@ function drawCellWithHeadBands(
   destX: number,
   destY: number
 ): void {
+  const srcScale = getMovAtlasScale(movImg);
   const useBands = Math.abs(offsetX) > 0.35 || Math.abs(headY) > 0.35;
   if (!useBands) {
-    ctx.drawImage(movImg, sx, sy, MOV_CELL.width, MOV_CELL.height, destX, destY, MOV_CELL.width, MOV_CELL.height);
+    ctx.drawImage(
+      movImg,
+      sx * srcScale,
+      sy * srcScale,
+      MOV_CELL.width * srcScale,
+      MOV_CELL.height * srcScale,
+      destX,
+      destY,
+      MOV_CELL.width,
+      MOV_CELL.height
+    );
     return;
   }
   const influence = (y: number) => easeSmoothstep(clamp01((190 - y) / 102));
@@ -2009,10 +2025,10 @@ function drawCellWithHeadBands(
     const destH = Math.max(1, end - dy) + extraSrc * scaleH;
     ctx.drawImage(
       movImg,
-      sx,
-      sy + top,
-      MOV_CELL.width,
-      bandH + extraSrc,
+      sx * srcScale,
+      (sy + top) * srcScale,
+      MOV_CELL.width * srcScale,
+      (bandH + extraSrc) * srcScale,
       destX + offsetX * wMid,
       destY + dy,
       MOV_CELL.width,
@@ -4096,12 +4112,13 @@ export function drawPushupScene(
     ctx.beginPath();
     ctx.ellipse(0, -44, 56, 48, 0, 0, Math.PI * 2);
     ctx.clip();
+    const srcScale = getMovAtlasScale(opts.movImg);
     ctx.drawImage(
       opts.movImg,
-      hsx,
-      hsy,
-      MOV_CELL.width,
-      headCropH,
+      hsx * srcScale,
+      hsy * srcScale,
+      MOV_CELL.width * srcScale,
+      headCropH * srcScale,
       -MOV_CELL.width / 2,
       -headCropH + 8,
       MOV_CELL.width,

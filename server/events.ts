@@ -60,6 +60,9 @@ export interface AgentEvent {
     | "guidelines:updated"
     | "chat:stream"
     | "schedule:ran"
+    | "reminder:fired"
+    | "panel:show"
+    | "panel:toggle"
     | "bonsai:status";
   payload: unknown;
 }

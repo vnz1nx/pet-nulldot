@@ -187,10 +187,11 @@ async function ensureBonsaiAwake(needsVision: boolean): Promise<void> {
     broadcastStatus();
     eventBus.setPetState("running", canUseVision ? "Acordando visão local..." : "Acordando IA local...");
 
+    const isMtpModel = /-mtp-/i.test(path.basename(BONSAI_MODEL_PATH));
     const args = [
       "-m",
       BONSAI_MODEL_PATH,
-      ...(canUseVision ? ["--mmproj", BONSAI_MMPROJ_PATH] : []),
+      ...(canUseVision ? ["--mmproj", BONSAI_MMPROJ_PATH, "--image-min-tokens", "1024"] : []),
       "--host",
       "127.0.0.1",
       "--port",
@@ -208,7 +209,10 @@ async function ensureBonsaiAwake(needsVision: boolean): Promise<void> {
       "--cache-type-v",
       "q8_0",
       "--reasoning-budget",
-      "512"
+      "512",
+      ...(isMtpModel
+        ? ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0"]
+        : [])
     ];
 
     const env = {
@@ -293,6 +297,7 @@ async function requestBonsaiCompletion(
   model: string,
   formattedMessages: unknown[],
   enableThinking: boolean,
+  maxTokens: number,
   onStream?: StreamCallback
 ): Promise<{ content: string; reasoning?: string }> {
   // Perfis oficiais de amostragem da PrismML para Qwen3.5 / Ternary-Bonsai-2-9B
@@ -305,7 +310,7 @@ async function requestBonsaiCompletion(
         presence_penalty: 1.0,
         repeat_penalty: 1.0,
         repeat_last_n: 64,
-        max_tokens: 2048
+        max_tokens: maxTokens
       }
     : {
         temperature: 0.7,
@@ -315,7 +320,7 @@ async function requestBonsaiCompletion(
         presence_penalty: 1.5,
         repeat_penalty: 1.0,
         repeat_last_n: 64,
-        max_tokens: 2048
+        max_tokens: maxTokens
       };
 
   const useStream = Boolean(onStream);
@@ -326,6 +331,7 @@ async function requestBonsaiCompletion(
       model,
       messages: formattedMessages,
       ...sampling,
+      cache_prompt: true,
       stream: useStream,
       ...(useStream ? { stream_options: { include_usage: true } } : {}),
       chat_template_kwargs: { enable_thinking: enableThinking }
@@ -473,6 +479,11 @@ async function requestBonsaiCompletion(
   return { content, reasoning };
 }
 
+function isLocalConnectionError(err: unknown): boolean {
+  const msg = (err instanceof Error ? `${err.message} ${String((err as { cause?: unknown }).cause ?? "")}` : String(err)).toLowerCase();
+  return /(fetch failed|econnrefused|econnreset|socket|terminated|und_err|networkerror|http 502|http 503)/i.test(msg);
+}
+
 export async function callBonsaiLocal(params: {
   model?: string;
   messages: ChatMessage[];
@@ -511,11 +522,31 @@ export async function callBonsaiLocal(params: {
     });
 
     const targetModel = params.model || BONSAI_MODEL_ID;
-    let out = await requestBonsaiCompletion(targetModel, formattedMessages, enableThinking, params.onStream);
+    const lastUserText = [...params.messages].reverse().find((m) => m.role === "user")?.content ?? "";
+    const needsLongOutput = /(apresenta[cç][aã]o|slides?|deck|design|canva|post|story|banner|cartaz|c[oó]digo|script|relat[oó]rio)/i.test(
+      lastUserText
+    );
+    const maxTokens = needsLongOutput ? 3584 : 2048;
+
+    const runWithReconnect = async (thinking: boolean) => {
+      try {
+        return await requestBonsaiCompletion(targetModel, formattedMessages, thinking, maxTokens, params.onStream);
+      } catch (err) {
+        if (!isLocalConnectionError(err)) throw err;
+        // Recupera automaticamente se o llama-server local caiu ou resetou o socket no meio do turno
+        if (!(await isServerHealthy())) {
+          await stopBonsaiServer("fetch-failed-recovery");
+        }
+        await ensureBonsaiAwake(hasImage);
+        return await requestBonsaiCompletion(targetModel, formattedMessages, thinking, maxTokens, params.onStream);
+      }
+    };
+
+    let out = await runWithReconnect(enableThinking);
 
     // Fallback de segurança caso o orçamento de thinking esgote sem emitir resposta final
     if (!out.content && enableThinking) {
-      const retry = await requestBonsaiCompletion(targetModel, formattedMessages, false, params.onStream);
+      const retry = await runWithReconnect(false);
       out = { content: retry.content, reasoning: out.reasoning };
     }
 

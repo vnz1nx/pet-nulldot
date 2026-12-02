@@ -143,6 +143,12 @@ export function App() {
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [messages, setMessages] = useState<MessageRecord[]>([]);
   const [input, setInput] = useState("");
+  const [attachedImage, setAttachedImage] = useState<{
+    base64: string;
+    mimeType: string;
+    previewUrl: string;
+    name: string;
+  } | null>(null);
   const [sending, setSending] = useState(false);
   const [liveStream, setLiveStream] = useState<LiveStreamState | null>(null);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
@@ -169,8 +175,82 @@ export function App() {
   const [newSchedule, setNewSchedule] = useState({ name: "", cron_expr: "0 8 * * *", prompt: "" });
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
   const guidelinesDirtyRef = useRef(false);
   guidelinesDirtyRef.current = guidelinesDirty;
+
+  const processImageFile = async (file: File) => {
+    if (!file.type.startsWith("image/")) {
+      notify("Selecione ou cole um arquivo de imagem (PNG, JPG, WebP).");
+      return;
+    }
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ""));
+        reader.onerror = () => reject(new Error("Falha ao ler imagem."));
+        reader.readAsDataURL(file);
+      });
+
+      // Redimensiona imagens muito grandes para até 1280px mantendo nitidez de texto e protegendo a VRAM da RTX 2050
+      const optimized = await new Promise<{ base64: string; mimeType: string; previewUrl: string }>((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          const maxSide = 1280;
+          const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+          const w = Math.max(1, Math.round(img.width * scale));
+          const h = Math.max(1, Math.round(img.height * scale));
+          const canvas = document.createElement("canvas");
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) {
+            const comma = dataUrl.indexOf(",");
+            resolve({
+              base64: comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl,
+              mimeType: file.type || "image/png",
+              previewUrl: dataUrl
+            });
+            return;
+          }
+          ctx.drawImage(img, 0, 0, w, h);
+          const outMime = file.type === "image/png" && w * h <= 900_000 ? "image/png" : "image/jpeg";
+          const outUrl = canvas.toDataURL(outMime, 0.9);
+          const comma = outUrl.indexOf(",");
+          resolve({
+            base64: comma >= 0 ? outUrl.slice(comma + 1) : outUrl,
+            mimeType: outMime,
+            previewUrl: outUrl
+          });
+        };
+        img.onerror = () => {
+          const comma = dataUrl.indexOf(",");
+          resolve({
+            base64: comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl,
+            mimeType: file.type || "image/png",
+            previewUrl: dataUrl
+          });
+        };
+        img.src = dataUrl;
+      });
+
+      setAttachedImage({ ...optimized, name: file.name || "print.png" });
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Erro ao processar imagem.");
+    }
+  };
+
+  const handleChatPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const imgItem = items.find((it) => it.type.startsWith("image/"));
+    if (imgItem) {
+      const file = imgItem.getAsFile();
+      if (file) {
+        e.preventDefault();
+        void processImageFile(file);
+      }
+    }
+  };
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -317,26 +397,38 @@ export function App() {
   const handleSend = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const text = input.trim();
-    if (!text || sending) return;
+    const img = attachedImage;
+    if ((!text && !img) || sending) return;
     setSending(true);
     setInput("");
+    setAttachedImage(null);
     try {
       let tid = activeThreadId;
       if (!tid) {
         const created = await apiFetch<{ thread: ThreadRecord }>("/api/threads", {
           method: "POST",
-          body: JSON.stringify({ title: text.slice(0, 50) })
+          body: JSON.stringify({ title: (text || "Análise de print").slice(0, 50) })
         });
         tid = created.thread.id;
         setActiveThreadId(tid);
       }
       setMessages((prev) => [
         ...prev,
-        { id: `tmp_${Date.now()}`, role: "user", content: text, meta_json: null, created_at: Date.now() }
+        {
+          id: `tmp_${Date.now()}`,
+          role: "user",
+          content: text || "Analise esta imagem e me ajude com a resposta/solução.",
+          meta_json: img ? JSON.stringify({ hasImage: true, imagePreviewUrl: img.previewUrl }) : null,
+          created_at: Date.now()
+        }
       ]);
       await apiFetch("/api/chat", {
         method: "POST",
-        body: JSON.stringify({ threadId: tid, message: text })
+        body: JSON.stringify({
+          threadId: tid,
+          message: text,
+          ...(img ? { imageBase64: img.base64, imageMimeType: img.mimeType } : {})
+        })
       });
       setLiveStream(null);
       await Promise.all([refreshMessages(tid), refreshThreads()]);
@@ -622,6 +714,7 @@ export function App() {
                         mode?: string;
                         primary?: { provider: string; model: string; latencyMs: number };
                         reasoning?: string;
+                        imagePreviewUrl?: string;
                         steps?: Array<{ tool: string; args: Record<string, unknown>; resultPreview: string }>;
                         contributions?: Array<{ roleLabel: string; content: string; latencyMs: number; error?: string }>;
                       })
@@ -670,6 +763,14 @@ export function App() {
                               ))}
                             </div>
                           </details>
+                        )}
+
+                        {meta?.imagePreviewUrl && (
+                          <img
+                            src={meta.imagePreviewUrl}
+                            alt="Imagem enviada"
+                            className="mb-2 max-h-64 rounded-xl border border-white/15 object-contain"
+                          />
                         )}
 
                         <div className="whitespace-pre-wrap break-words">
@@ -744,17 +845,70 @@ export function App() {
               </div>
 
               {/* Input */}
-              <form onSubmit={handleSend} className="border-t border-[#232735] bg-[#0e1016] p-3">
+              <form
+                onSubmit={handleSend}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const file = e.dataTransfer?.files?.[0];
+                  if (file) void processImageFile(file);
+                }}
+                className="border-t border-[#232735] bg-[#0e1016] p-3"
+              >
+                {attachedImage && (
+                  <div className="mb-2 flex items-center gap-3 rounded-xl border border-[#2a2f40] bg-[#141722] p-2">
+                    <img
+                      src={attachedImage.previewUrl}
+                      alt="Prévia do anexo"
+                      className="h-14 w-14 rounded-lg border border-white/10 object-cover"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-xs font-medium text-zinc-200">{attachedImage.name}</div>
+                      <div className="text-[11px] text-emerald-400">
+                        Visão offline pronta (Bonsai mmproj-Q8_0 sob demanda)
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setAttachedImage(null)}
+                      className="rounded-lg border border-[#30364a] px-2 py-1 text-xs text-zinc-300 hover:bg-[#1f2433]"
+                      title="Remover imagem"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                )}
                 <div className="flex gap-2">
+                  <input
+                    ref={imageInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) void processImageFile(file);
+                      e.target.value = "";
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => imageInputRef.current?.click()}
+                    disabled={sending}
+                    title="Anexar print ou imagem (ou cole com Ctrl+V)"
+                    className="rounded-xl border border-[#2a2f40] bg-[#141722] px-3 py-2.5 text-sm text-zinc-200 transition hover:border-emerald-400/60 hover:text-white disabled:opacity-40"
+                  >
+                    📷
+                  </button>
                   <input
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
-                    placeholder="Peça uma tarefa ou use /pesquisar para buscar na internet."
+                    onPaste={handleChatPaste}
+                    placeholder="Peça uma tarefa, cole um print (Ctrl+V) ou use /pesquisar..."
                     className="min-w-0 flex-1 rounded-xl border border-[#2a2f40] bg-[#141722] px-3.5 py-2.5 text-sm text-white outline-none focus:border-[#ff3b30]"
                   />
                   <button
                     type="submit"
-                    disabled={sending || !input.trim()}
+                    disabled={sending || (!input.trim() && !attachedImage)}
                     className="rounded-xl bg-[#ff3b30] px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-[#ff5147] disabled:opacity-40"
                   >
                     Enviar
@@ -1464,7 +1618,7 @@ export function App() {
                     onChange={(e) => updateConfig({ petTaskReminders: e.target.checked })}
                   />
                   <span>
-                    <strong>Lembretes do TaskHub nos Balões</strong> — avisa tarefas pendentes e faz perguntas rápidas (somente leitura)
+                    <strong>Lembretes do TaskHub nos Balões</strong> — avisa tarefas pendentes e conclui no TaskHub quando você responder &ldquo;Já fiz ✓&rdquo;
                   </span>
                 </label>
               </div>

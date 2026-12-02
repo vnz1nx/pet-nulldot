@@ -5,10 +5,12 @@ import path from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import {
   addMemory,
+  createReminder,
   createSchedule,
   createThread,
   CUSTOM_ASSETS_DIR,
   deleteMemory,
+  deleteReminderByQuery,
   deleteSchedule,
   deleteThread,
   getConfig,
@@ -16,6 +18,7 @@ import {
   GUIDELINES_PATH,
   listMemories,
   listMessages,
+  listReminders,
   listSchedules,
   listThreads,
   loadSecrets,
@@ -34,6 +37,7 @@ import { getProvidersStatus } from "./providers/router.js";
 import { getBonsaiRuntimeStatus, stopBonsaiServer } from "./providers/bonsaiLocal.js";
 import { listPendingApprovals, resolveApproval } from "./agent/approvals.js";
 import { runAgentTurn } from "./agent/loop.js";
+import { completeTaskHubTask } from "./agent/taskhubControl.js";
 import { directTools, getSystemCapabilities, getTailscaleIp } from "./agent/tools.js";
 import { reloadSchedules } from "./scheduler.js";
 
@@ -273,7 +277,9 @@ export async function startDotServer(staticDistDir: string): Promise<StartedServ
         const body = await readJsonBody(req);
         const threadId = typeof body.threadId === "string" ? body.threadId : createThread().id;
         const message = String(body.message ?? "").trim();
-        if (!message) {
+        const imageBase64 = typeof body.imageBase64 === "string" && body.imageBase64.trim() ? body.imageBase64.trim() : undefined;
+        const imageMimeType = typeof body.imageMimeType === "string" && body.imageMimeType.trim() ? body.imageMimeType.trim() : undefined;
+        if (!message && !imageBase64) {
           sendJson(res, 400, { error: "Mensagem vazia." });
           return;
         }
@@ -281,6 +287,8 @@ export async function startDotServer(staticDistDir: string): Promise<StartedServ
         const output = await runAgentTurn({
           threadId,
           userText: message,
+          imageBase64,
+          imageMimeType,
           override,
           interactive: true,
           onScheduleChanged: reloadSchedules
@@ -382,7 +390,32 @@ export async function startDotServer(staticDistDir: string): Promise<StartedServ
             : 45;
         const ttlMs = action === "snooze" ? snoozeMin * 60_000 : 24 * 60 * 60_000;
         const until = now + ttlMs;
-        // Silencia/adia apenas em memória do Null Dot — nunca altera o taskhub.db
+
+        let taskHubSynced: boolean | undefined;
+        let taskHubMessage: string | undefined;
+
+        if (action === "done") {
+          // Conclui a tarefa no TaskHub pelo socket oficial (nunca escreve direto no taskhub.db)
+          const syncResult = await completeTaskHubTask(id);
+          taskHubSynced = syncResult.ok;
+          taskHubMessage = syncResult.message;
+          if (!syncResult.ok) {
+            pruneExpiredReminderAcks(now);
+            sendJson(res, 200, {
+              ok: false,
+              id,
+              action,
+              ackedAt: now,
+              until: now,
+              ackedCount: reminderAcks.size,
+              taskHubSynced: false,
+              taskHubMessage: syncResult.message
+            });
+            return;
+          }
+        }
+
+        // Silencia/adia na memória do Null Dot após confirmação (ou para snooze/dismiss)
         reminderAcks.set(id, { id, action, ackedAt: now, until });
         pruneExpiredReminderAcks(now);
         sendJson(res, 200, {
@@ -391,7 +424,9 @@ export async function startDotServer(staticDistDir: string): Promise<StartedServ
           action,
           ackedAt: now,
           until,
-          ackedCount: reminderAcks.size
+          ackedCount: reminderAcks.size,
+          ...(taskHubSynced !== undefined ? { taskHubSynced } : {}),
+          ...(taskHubMessage !== undefined ? { taskHubMessage } : {})
         });
         return;
       }
@@ -640,9 +675,47 @@ export async function startDotServer(staticDistDir: string): Promise<StartedServ
         return;
       }
 
+      if (pathname === "/api/reminders" && req.method === "GET") {
+        const includeDone = urlObj.searchParams.get("all") === "1";
+        sendJson(res, 200, { reminders: listReminders(includeDone) });
+        return;
+      }
+
+      if (pathname === "/api/reminders" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const title = String(body.title ?? "").trim();
+        const dueAt = Number(body.due_at);
+        if (!title || !Number.isFinite(dueAt)) {
+          sendJson(res, 400, { error: "Informe 'title' e 'due_at' (timestamp em ms)." });
+          return;
+        }
+        const r = createReminder(title, dueAt, String(body.notes ?? ""));
+        sendJson(res, 201, { reminder: r });
+        return;
+      }
+
+      if (pathname.startsWith("/api/reminders/") && req.method === "DELETE") {
+        const id = decodeURIComponent(pathname.split("/")[3] ?? "");
+        const removed = deleteReminderByQuery(id);
+        sendJson(res, 200, { ok: true, removed });
+        return;
+      }
+
       if (pathname === "/api/bonsai/sleep" && req.method === "POST") {
         await stopBonsaiServer("manual-ui");
         sendJson(res, 200, { ok: true, bonsai: getBonsaiRuntimeStatus() });
+        return;
+      }
+
+      if (pathname === "/api/panel/show" && req.method === "POST") {
+        eventBus.broadcast({ type: "panel:show", payload: { at: Date.now() } });
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (pathname === "/api/panel/toggle" && req.method === "POST") {
+        eventBus.broadcast({ type: "panel:toggle", payload: { at: Date.now() } });
+        sendJson(res, 200, { ok: true });
         return;
       }
 
@@ -767,10 +840,10 @@ export async function startDotServer(staticDistDir: string): Promise<StartedServ
     }
   };
 
-  // Monitoramento ultra-leve de app ativo/fullscreen/mídia (zero screenshots) a cada 5s
+  // Monitoramento ultra-leve de app ativo/fullscreen/mídia (zero screenshots) a cada 10s
   const activeWindowTimer = setInterval(() => {
     void pollActiveWindow();
-  }, 5000);
+  }, 10_000);
 
   // Checagem leve do TaskHub a cada 5 minutos (+ primeira checagem 45s após iniciar)
   const reminderInitialTimer = setTimeout(() => {
@@ -840,9 +913,32 @@ export async function startDotServer(staticDistDir: string): Promise<StartedServ
       clearTimeout(reminderInitialTimer);
       clearInterval(reminderLoopTimer);
       eventBus.off("event", onEvent);
-      await stopBonsaiServer("server-shutdown");
-      wss.close();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      for (const c of clients) {
+        try {
+          c.terminate();
+        } catch {
+          // ignora
+        }
+      }
+      clients.clear();
+      await Promise.race([
+        stopBonsaiServer("server-shutdown"),
+        new Promise<void>((resolve) => setTimeout(resolve, 1500))
+      ]);
+      try {
+        wss.close();
+      } catch {
+        // ignora
+      }
+      try {
+        server.closeAllConnections?.();
+      } catch {
+        // ignora
+      }
+      await Promise.race([
+        new Promise<void>((resolve) => server.close(() => resolve())),
+        new Promise<void>((resolve) => setTimeout(resolve, 800))
+      ]);
     }
   };
 }

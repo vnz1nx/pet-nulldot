@@ -39,18 +39,25 @@ const MOUSE_CARRY_STEP_MAX_DELTA = 26;
 const MOUSE_CARRY_ESCAPE_THRESHOLD_PX = 6;
 const VALID_ACTIVITIES: ReadonlySet<string> = new Set(["walk", "pc", "devotional", "prayer", "bed", "study"]);
 
+const PANEL_IDLE_DESTROY_MS = 120_000;
+let panelIdleDestroyTimer: NodeJS.Timeout | null = null;
+let lastEmittedCursorX = Number.NaN;
+let lastEmittedCursorY = Number.NaN;
+let lastEmittedCursorMovedAt = -1;
+let lastEmittedCursorIdle = -1;
+
 let serverHandle: StartedServer | null = null;
 let petWindow: BrowserWindow | null = null;
 let panelWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let cursorTimer: NodeJS.Timeout | null = null;
-let mouseRescanTimer: NodeJS.Timeout | null = null;
 let mutterIdleTimer: NodeJS.Timeout | null = null;
 let mutterIdleMs: number | null = null;
 let mutterIdleFetchedAt = 0;
 let mutterIdleInFlight = false;
 let lastEmittedIdleSec = -1;
-const inputStreams = new Map<string, fs.ReadStream>();
+let mouseHelperProc: ChildProcess | null = null;
+let lastTrayMenuKey = "";
 let isQuitting = false;
 let lastMouseNudgeAt = 0;
 let lastInputShapeKey = "";
@@ -73,9 +80,14 @@ let trackedCursor = { x: 0, y: 0 };
 let lastX11Cursor = { x: -1, y: -1 };
 let lastCursorMoveAt = 0;
 
+// Otimizações de RAM/VRAM do Chromium/V8 antes do app.whenReady() sem afetar renderização visual
+app.commandLine.appendSwitch("js-flags", "--max-old-space-size=160");
+app.commandLine.appendSwitch("renderer-process-limit", "2");
+app.commandLine.appendSwitch("disable-features", "SpareRendererForSitePerProcess,ScreenAIOCREnabled");
+
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
-  app.quit();
+  app.exit(0);
 }
 
 function getBaseUrl(): string {
@@ -139,143 +151,216 @@ function recordPhysicalMouseInput(dx: number, dy: number, buttons: number): void
   }
 }
 
-function listPhysicalMouseDevicePaths(): string[] {
-  const found: string[] = [];
+const MOUSE_DELTA_HELPER_SCRIPT = `
+import os, re, select, signal, struct, sys, time
+
+running = True
+def _stop(_sig, _frame):
+    global running
+    running = False
+
+signal.signal(signal.SIGTERM, _stop)
+signal.signal(signal.SIGINT, _stop)
+
+def list_mouse_paths():
+    found = []
+    try:
+        with open("/proc/bus/input/devices", "r", encoding="utf-8", errors="ignore") as f:
+            text = f.read()
+        for block in text.split("\\n\\n"):
+            if not block.strip() or re.search(r"ydotoold", block, re.I):
+                continue
+            m = re.search(r"H:\\s*Handlers=.*\\b(mouse\\d+)\\b", block)
+            if m:
+                found.append(f"/dev/input/{m.group(1)}")
+    except Exception:
+        pass
+    return found
+
+def list_evdev_paths():
+    found = []
+    try:
+        with open("/proc/bus/input/devices", "r", encoding="utf-8", errors="ignore") as f:
+            text = f.read()
+        for block in text.split("\\n\\n"):
+            if not re.search(r"B:\\s*REL=", block, re.I) or re.search(r"ydotoold", block, re.I):
+                continue
+            m = re.search(r"H:\\s*Handlers=.*\\b(event\\d+)\\b", block)
+            if m:
+                found.append(f"/dev/input/{m.group(1)}")
+    except Exception:
+        pass
+    return found
+
+# fd -> (path, kind, pending_bytes)
+open_fds = {}
+
+def open_dev(dev_path, kind):
+    for p, _k, _buf in open_fds.values():
+        if p == dev_path:
+            return True
+    try:
+        fd = os.open(dev_path, os.O_RDONLY | os.O_NONBLOCK)
+        open_fds[fd] = [dev_path, kind, b""]
+        return True
+    except Exception:
+        return False
+
+def sync_devices():
+    paths = list_mouse_paths()
+    opened = 0
+    for p in paths:
+        if open_dev(p, "ps2"):
+            opened += 1
+    if not open_fds:
+        for p in list_evdev_paths():
+            if open_dev(p, "evdev"):
+                opened += 1
+    if not open_fds:
+        open_dev("/dev/input/mice", "ps2")
+
+sync_devices()
+last_scan = time.monotonic()
+
+try:
+    while running:
+        now = time.monotonic()
+        if now - last_scan >= 8.0:
+            sync_devices()
+            last_scan = now
+        fds = list(open_fds.keys())
+        if not fds:
+            time.sleep(1.0)
+            continue
+        try:
+            rlist, _, _ = select.select(fds, [], [], 0.5)
+        except Exception:
+            time.sleep(0.2)
+            continue
+        dx = 0
+        dy = 0
+        buttons = 0
+        dead = []
+        for fd in rlist:
+            entry = open_fds.get(fd)
+            if not entry:
+                continue
+            kind = entry[1]
+            try:
+                chunk = os.read(fd, 512)
+                if not chunk:
+                    dead.append(fd)
+                    continue
+            except BlockingIOError:
+                continue
+            except OSError:
+                dead.append(fd)
+                continue
+            buf = entry[2] + chunk
+            if kind == "ps2":
+                off = 0
+                n = len(buf)
+                while off + 3 <= n:
+                    flags = buf[off]
+                    if (flags & 0x08) == 0:
+                        off += 1
+                        continue
+                    buttons |= (flags & 0x07)
+                    if (flags & 0xC0) == 0:
+                        b1 = buf[off + 1]
+                        b2 = buf[off + 2]
+                        dx += b1 - 256 if b1 >= 128 else b1
+                        dy -= b2 - 256 if b2 >= 128 else b2
+                    off += 3
+                entry[2] = buf[off:]
+            else:
+                off = 0
+                n = len(buf)
+                while off + 24 <= n:
+                    ev_type, ev_code, ev_val = struct.unpack_from("<HHi", buf, off + 16)
+                    if ev_type == 2:
+                        if ev_code == 0:
+                            dx += int(ev_val / 1.25)
+                        elif ev_code == 1:
+                            dy += int(ev_val / 1.25)
+                    off += 24
+                entry[2] = buf[off:]
+        for fd in dead:
+            open_fds.pop(fd, None)
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+        if dx != 0 or dy != 0 or buttons != 0:
+            try:
+                sys.stdout.write(f"{dx} {dy} {buttons}\\n")
+                sys.stdout.flush()
+            except BrokenPipeError:
+                break
+finally:
+    for fd in list(open_fds.keys()):
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+`;
+
+function stopMouseDeltaWatcher(): void {
+  const proc = mouseHelperProc;
+  mouseHelperProc = null;
+  if (!proc) return;
   try {
-    const procText = fs.readFileSync("/proc/bus/input/devices", "utf-8");
-    for (const block of procText.split("\n\n")) {
-      if (!block.trim()) continue;
-      // Exclui o dispositivo virtual do ydotoold para que o movimento do próprio Dot nunca cause falso escape
-      if (/ydotoold/i.test(block)) continue;
-      const m = block.match(/H:\s*Handlers=.*\b(mouse\d+)\b/);
-      if (m) found.push(`/dev/input/${m[1]}`);
-    }
+    proc.kill("SIGTERM");
   } catch {
     // ignora
   }
-  return found;
-}
-
-function attachPs2MouseStream(devPath: string): boolean {
-  if (inputStreams.has(devPath) || !fs.existsSync(devPath)) return false;
-  try {
-    fs.accessSync(devPath, fs.constants.R_OK);
-    const stream = fs.createReadStream(devPath, { highWaterMark: 3 * 32 });
-    let pending: Buffer = Buffer.alloc(0);
-    // Protocolo PS/2 padrão (3 bytes): [flags (bit 3 sempre 1, bits 0..2 botões), dx int8, -dy int8]
-    stream.on("data", (chunk: Buffer | string) => {
-      const buf: Buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      pending = pending.length > 0 ? Buffer.concat([pending, buf]) : buf;
-      let dx = 0;
-      let dy = 0;
-      let buttons = 0;
-      let offset = 0;
-      while (offset + 3 <= pending.length) {
-        const flags = pending[offset];
-        if ((flags & 0x08) === 0) {
-          // Ressincroniza stream PS/2 se algum byte ficar desalinhado
-          offset += 1;
-          continue;
-        }
-        buttons |= flags & 0x07;
-        if ((flags & 0xc0) === 0) {
-          dx += pending.readInt8(offset + 1);
-          dy -= pending.readInt8(offset + 2);
-        }
-        offset += 3;
-      }
-      pending = offset < pending.length ? pending.subarray(offset) : Buffer.alloc(0);
-      if (dx !== 0 || dy !== 0 || buttons !== 0) {
-        recordPhysicalMouseInput(dx, dy, buttons);
-      }
-    });
-    const cleanup = () => {
-      if (inputStreams.get(devPath) === stream) {
-        inputStreams.delete(devPath);
-      }
-    };
-    stream.on("error", cleanup);
-    stream.on("close", cleanup);
-    inputStreams.set(devPath, stream);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Escuta individualmente todos os `/dev/input/mouse*` FÍSICOS (touchpad + mouses USB/Bluetooth,
- * com re-scan periódico para hotplug), ignorando o dispositivo virtual `ydotoold` (`mouseN`).
- * Assim, 100% dos eventos capturados são movimento real do usuário — permitindo que o Dot
- * corra carregando o cursor sem auto-cancelar, mas soltando instantaneamente quando o usuário mexer.
- */
-function startMouseDeltaWatcher(): void {
-  const syncPhysicalMice = (): number => {
-    const paths = listPhysicalMouseDevicePaths();
-    for (const devPath of paths) {
-      attachPs2MouseStream(devPath);
-    }
-    return inputStreams.size;
-  };
-
-  if (syncPhysicalMice() > 0) {
-    mouseRescanTimer = setInterval(() => {
-      if (!isQuitting) syncPhysicalMice();
-    }, 8000);
-    return;
-  }
-
-  // Fallback 1: varre /proc/bus/input/devices atrás de handlers event* que emitam EV_REL (ignorando ydotoold)
-  const candidates = new Set<string>();
-  try {
-    const procText = fs.readFileSync("/proc/bus/input/devices", "utf-8");
-    for (const block of procText.split("\n\n")) {
-      if (!/B:\s*REL=/i.test(block)) continue;
-      if (/ydotoold/i.test(block)) continue;
-      const m = block.match(/H:\s*Handlers=.*\b(event\d+)\b/);
-      if (m) candidates.add(`/dev/input/${m[1]}`);
-    }
-  } catch {
-    // ignora
-  }
-
-  for (const devPath of candidates) {
+  setTimeout(() => {
     try {
-      const stream = fs.createReadStream(devPath, { highWaterMark: 24 * 16 });
-      let pending: Buffer = Buffer.alloc(0);
-      stream.on("data", (chunk: Buffer | string) => {
-        const buf: Buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        pending = pending.length > 0 ? Buffer.concat([pending, buf]) : buf;
-        let dx = 0;
-        let dy = 0;
-        let offset = 0;
-        while (offset + 24 <= pending.length) {
-          const evType = pending.readUInt16LE(offset + 16);
-          const evCode = pending.readUInt16LE(offset + 18);
-          const evVal = pending.readInt32LE(offset + 20);
-          if (evType === 2) {
-            if (evCode === 0) dx += evVal;
-            else if (evCode === 1) dy += evVal;
-          }
-          offset += 24;
-        }
-        pending = offset < pending.length ? pending.subarray(offset) : Buffer.alloc(0);
-        if (dx !== 0 || dy !== 0) {
-          recordPhysicalMouseInput(dx / 1.25, dy / 1.25, 0);
-        }
-      });
-      stream.on("error", () => {
-        inputStreams.delete(devPath);
-      });
-      inputStreams.set(devPath, stream);
+      if (proc.exitCode === null) proc.kill("SIGKILL");
     } catch {
       // ignora
     }
-  }
+  }, 150).unref?.();
+}
 
-  // Fallback 2: /dev/input/mice somente se nenhum dispositivo físico individual foi acessível
-  if (inputStreams.size === 0) {
-    attachPs2MouseStream("/dev/input/mice");
+/**
+ * Escuta os `/dev/input/mouse*` FÍSICOS (touchpad + mouses USB/Bluetooth, com hotplug) em um
+ * subprocesso Python isolado com O_NONBLOCK + select(), ignorando o dispositivo virtual `ydotoold`.
+ * Rodar fora do thread pool libuv do Electron evita que o encerramento (app.quit / process.exit)
+ * fique travado esperando mousedev_read em dispositivos parados.
+ */
+function startMouseDeltaWatcher(): void {
+  if (isQuitting || process.platform !== "linux" || mouseHelperProc) return;
+  try {
+    const proc = spawn("/usr/bin/python3", ["-u", "-c", MOUSE_DELTA_HELPER_SCRIPT], {
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    mouseHelperProc = proc;
+    let pending = "";
+    proc.stdout?.on("data", (chunk: Buffer) => {
+      pending += chunk.toString("utf-8");
+      const lines = pending.split("\n");
+      pending = lines.pop() ?? "";
+      for (const line of lines) {
+        const parts = line.trim().split(" ");
+        if (parts.length !== 3) continue;
+        const dx = Number(parts[0]);
+        const dy = Number(parts[1]);
+        const buttons = Number(parts[2]);
+        if (Number.isFinite(dx) && Number.isFinite(dy) && Number.isFinite(buttons)) {
+          recordPhysicalMouseInput(dx, dy, buttons);
+        }
+      }
+    });
+    const onDown = () => {
+      if (mouseHelperProc === proc) {
+        mouseHelperProc = null;
+      }
+    };
+    proc.on("error", onDown);
+    proc.on("exit", onDown);
+  } catch {
+    // fallback silencioso
   }
 }
 
@@ -671,7 +756,7 @@ function startUserIdleWatcher(): void {
     );
   };
   pollMutterIdle();
-  mutterIdleTimer = setInterval(pollMutterIdle, 2500);
+  mutterIdleTimer = setInterval(pollMutterIdle, 8000);
 }
 
 function getUserIdleSec(now: number): number {
@@ -748,7 +833,7 @@ function createPetWindow(): void {
     petWindow = null;
   });
 
-  // Emite a coordenada global do cursor a ~25fps para o Null girar a cabeça + detectar proximidade no Wayland
+  // Emite a coordenada global do cursor somente quando houver mudança real (0 IPC/s em repouso)
   cursorTimer = setInterval(() => {
     if (!petWindow || petWindow.isDestroyed()) return;
     const now = Date.now();
@@ -765,27 +850,65 @@ function createPetWindow(): void {
       }
     }
     const idleSec = getUserIdleSec(now);
-    petWindow.webContents.send("null-dot:cursor", {
-      x: Math.round(trackedCursor.x),
-      y: Math.round(trackedCursor.y),
-      movedAt: lastCursorMoveAt,
-      idleSec
-    });
+    const rx = Math.round(trackedCursor.x);
+    const ry = Math.round(trackedCursor.y);
+    const cursorChanged =
+      mouseCarryActive ||
+      rx !== lastEmittedCursorX ||
+      ry !== lastEmittedCursorY ||
+      lastCursorMoveAt !== lastEmittedCursorMovedAt ||
+      idleSec !== lastEmittedCursorIdle;
+    if (cursorChanged) {
+      lastEmittedCursorX = rx;
+      lastEmittedCursorY = ry;
+      lastEmittedCursorMovedAt = lastCursorMoveAt;
+      lastEmittedCursorIdle = idleSec;
+      petWindow.webContents.send("null-dot:cursor", {
+        x: rx,
+        y: ry,
+        movedAt: lastCursorMoveAt,
+        idleSec
+      });
+    }
     if (idleSec !== lastEmittedIdleSec) {
       lastEmittedIdleSec = idleSec;
       petWindow.webContents.send("null-dot:user-idle", { idleSec, at: now });
     }
-  }, 40);
+  }, 50);
+}
+
+function clearPanelIdleDestroyTimer(): void {
+  if (panelIdleDestroyTimer) {
+    clearTimeout(panelIdleDestroyTimer);
+    panelIdleDestroyTimer = null;
+  }
+}
+
+function schedulePanelIdleDestroy(): void {
+  clearPanelIdleDestroyTimer();
+  panelIdleDestroyTimer = setTimeout(() => {
+    panelIdleDestroyTimer = null;
+    if (!panelWindow || panelWindow.isDestroyed()) return;
+    if (panelWindow.isVisible() && !panelWindow.isMinimized()) return;
+    // Libera o processo Renderer do painel (~90-140 MB) após ociosidade oculto
+    panelWindow.destroy();
+    panelWindow = null;
+    refreshTrayMenu();
+  }, PANEL_IDLE_DESTROY_MS);
 }
 
 function createPanelWindow(): void {
+  clearPanelIdleDestroyTimer();
   panelWindow = new BrowserWindow({
     width: 1160,
     height: 760,
     minWidth: 820,
     minHeight: 560,
     show: false,
-    skipTaskbar: true,
+    minimizable: true,
+    maximizable: true,
+    resizable: true,
+    skipTaskbar: false,
     title: "Null Dot — Centro de Comando",
     icon: ICON_PATH,
     backgroundColor: "#090a0d",
@@ -793,14 +916,11 @@ function createPanelWindow(): void {
     webPreferences: {
       preload: PRELOAD_PATH,
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      backgroundThrottling: true
     }
   });
 
-  panelWindow.setSkipTaskbar(true);
-  panelWindow.on("ready-to-show", () => panelWindow?.setSkipTaskbar(true));
-  panelWindow.on("show", () => ensureSkipTaskbar(panelWindow));
-  panelWindow.on("hide", () => panelWindow?.setSkipTaskbar(true));
   panelWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url).catch(() => {});
     return { action: "deny" };
@@ -808,12 +928,31 @@ function createPanelWindow(): void {
 
   void panelWindow.loadURL(`${getBaseUrl()}/?view=panel`);
 
+  panelWindow.on("show", () => {
+    clearPanelIdleDestroyTimer();
+    refreshTrayMenu();
+  });
+  panelWindow.on("hide", () => {
+    schedulePanelIdleDestroy();
+    refreshTrayMenu();
+  });
+  panelWindow.on("minimize", () => refreshTrayMenu());
+  panelWindow.on("restore", () => {
+    clearPanelIdleDestroyTimer();
+    refreshTrayMenu();
+  });
+
   panelWindow.on("close", (e) => {
     if (!isQuitting) {
       e.preventDefault();
-      panelWindow?.setSkipTaskbar(true);
       panelWindow?.hide();
     }
+  });
+
+  panelWindow.on("closed", () => {
+    clearPanelIdleDestroyTimer();
+    panelWindow = null;
+    refreshTrayMenu();
   });
 }
 
@@ -821,10 +960,28 @@ function showPanel(): void {
   if (!panelWindow || panelWindow.isDestroyed()) {
     createPanelWindow();
   }
-  panelWindow?.setSkipTaskbar(true);
-  panelWindow?.show();
-  ensureSkipTaskbar(panelWindow);
-  panelWindow?.focus();
+  if (!panelWindow) return;
+  if (panelWindow.isMinimized()) {
+    panelWindow.restore();
+  }
+  panelWindow.show();
+  panelWindow.moveTop();
+  // No GNOME/XWayland, breve pulso de alwaysOnTop fura o focus-stealing prevention ao abrir do Tray ou pesquisa
+  panelWindow.setAlwaysOnTop(true);
+  panelWindow.focus();
+  setTimeout(() => {
+    if (panelWindow && !panelWindow.isDestroyed()) {
+      panelWindow.setAlwaysOnTop(false);
+    }
+  }, 160);
+}
+
+function togglePanel(): void {
+  if (panelWindow && !panelWindow.isDestroyed() && panelWindow.isVisible() && !panelWindow.isMinimized()) {
+    panelWindow.hide();
+    return;
+  }
+  showPanel();
 }
 
 function applyPetActivity(activity: PetActivity): void {
@@ -908,7 +1065,16 @@ function buildPetMenu(opts: { includeQuit: boolean; currentActivity?: PetActivit
   const activeSkin = cfg.petSkin;
   const studyTimer = eventBus.getStudyTimer();
 
+  const isPanelShowing = Boolean(
+    panelWindow && !panelWindow.isDestroyed() && panelWindow.isVisible() && !panelWindow.isMinimized()
+  );
+
   const template: MenuItemConstructorOptions[] = [
+    {
+      label: isPanelShowing ? "➖ Recolher Painel / Chat" : "💬 Abrir Painel / Chat",
+      click: () => togglePanel()
+    },
+    { type: "separator" },
     {
       label: "⏱️ Modo Estudo (Plaquinha)",
       type: "radio",
@@ -1065,11 +1231,6 @@ function buildPetMenu(opts: { includeQuit: boolean; currentActivity?: PetActivit
           click: () => applyPetSkin("null-signal")
         }
       ]
-    },
-    { type: "separator" },
-    {
-      label: "💬 Abrir Painel / Chat",
-      click: () => showPanel()
     }
   );
 
@@ -1089,8 +1250,28 @@ function buildPetMenu(opts: { includeQuit: boolean; currentActivity?: PetActivit
   return Menu.buildFromTemplate(template);
 }
 
-function refreshTrayMenu(): void {
+function computeTrayMenuKey(): string {
+  const cfg = getConfig();
+  const isPanelShowing = Boolean(
+    panelWindow && !panelWindow.isDestroyed() && panelWindow.isVisible() && !panelWindow.isMinimized()
+  );
+  const studyRunning = eventBus.getStudyTimer().running;
+  return JSON.stringify([
+    isPanelShowing,
+    cfg.petActivity,
+    cfg.petSkin,
+    cfg.petRoutineEnabled !== false,
+    cfg.petClimbEnabled !== false,
+    cfg.petTaskReminders !== false,
+    studyRunning
+  ]);
+}
+
+function refreshTrayMenu(force = false): void {
   if (!tray) return;
+  const key = computeTrayMenuKey();
+  if (!force && key === lastTrayMenuKey) return;
+  lastTrayMenuKey = key;
   tray.setContextMenu(buildPetMenu({ includeQuit: true }));
 }
 
@@ -1098,8 +1279,9 @@ function createTray(): void {
   const img = nativeImage.createFromPath(ICON_PATH).resize({ width: 24, height: 24 });
   tray = new Tray(img);
   tray.setToolTip("Null Dot — Agente Local Multi-Modelos");
-  refreshTrayMenu();
-  tray.on("click", () => showPanel());
+  lastTrayMenuKey = "";
+  refreshTrayMenu(true);
+  tray.on("click", () => togglePanel());
 }
 
 app.on("second-instance", () => {
@@ -1107,17 +1289,22 @@ app.on("second-instance", () => {
 });
 
 app.whenReady().then(async () => {
+  if (!gotLock) return;
   serverHandle = await startDotServer(DIST_DIR);
   startMouseDeltaWatcher();
   startUserIdleWatcher();
   ensureShapeHelper();
   createPetWindow();
-  createPanelWindow();
+  // panelWindow criado sob demanda em showPanel() para economizar ~90-140 MB de RAM no boot
   createTray();
 
   onBusEvent = (evt: AgentEvent) => {
     if (evt.type === "pet:activity" || evt.type === "pet:config" || evt.type === "pet:study") {
       refreshTrayMenu();
+    } else if (evt.type === "panel:show") {
+      showPanel();
+    } else if (evt.type === "panel:toggle") {
+      togglePanel();
     }
   };
   eventBus.on("event", onBusEvent);
@@ -1133,8 +1320,7 @@ app.whenReady().then(async () => {
   });
 
   globalShortcut.register("CommandOrControl+Shift+Space", () => {
-    if (panelWindow?.isVisible()) {
-      panelWindow.setSkipTaskbar(true);
+    if (panelWindow?.isVisible() && !panelWindow.isMinimized()) {
       panelWindow.hide();
     } else {
       showPanel();
@@ -1321,29 +1507,52 @@ ipcMain.on("null-dot:open-panel", () => {
 });
 
 ipcMain.on("null-dot:hide-panel", () => {
-  panelWindow?.setSkipTaskbar(true);
   panelWindow?.hide();
 });
 
-app.on("before-quit", async () => {
+app.on("window-all-closed", () => {
+  // Mantém o Null Dot ativo na bandeja superior quando todas as janelas forem fechadas
+});
+
+let quitInProgress = false;
+app.on("before-quit", (e) => {
+  if (quitInProgress) return;
+  e.preventDefault();
+  quitInProgress = true;
   isQuitting = true;
   mouseCarryActive = false;
+
+  if (tray) {
+    try {
+      tray.destroy();
+    } catch {
+      // ignora
+    }
+    tray = null;
+  }
+  clearPanelIdleDestroyTimer();
   if (cursorTimer) clearInterval(cursorTimer);
-  if (mouseRescanTimer) clearInterval(mouseRescanTimer);
   if (mutterIdleTimer) clearInterval(mutterIdleTimer);
+  stopMouseDeltaWatcher();
   stopShapeHelper();
   if (onBusEvent) {
     eventBus.off("event", onBusEvent);
     onBusEvent = null;
   }
-  for (const s of inputStreams.values()) {
-    try {
-      s.destroy();
-    } catch {
-      // ignora
-    }
-  }
-  inputStreams.clear();
   globalShortcut.unregisterAll();
-  await serverHandle?.close();
+  if (panelWindow && !panelWindow.isDestroyed()) {
+    panelWindow.destroy();
+    panelWindow = null;
+  }
+  if (petWindow && !petWindow.isDestroyed()) {
+    petWindow.destroy();
+    petWindow = null;
+  }
+
+  void Promise.race([
+    serverHandle?.close() ?? Promise.resolve(),
+    new Promise<void>((resolve) => setTimeout(resolve, 650))
+  ]).finally(() => {
+    app.exit(0);
+  });
 });

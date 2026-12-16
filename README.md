@@ -2,6 +2,11 @@
 
 ![Preview de pet-nulldot](./docs/preview.png)
 
+| Roteador Multi-Modelo (Offline & Nuvem) | Mascote Interativo Mini-vnz1nxz & Rotina Viva |
+| :---: | :---: |
+| ![Roteador Multi-Modelo (Offline & Nuvem)](./docs/preview-2.png) | ![Mascote Interativo Mini-vnz1nxz & Rotina Viva](./docs/preview-3.png) |
+
+
 Agente desktop autônomo multi-modelo com mascote interativo em overlay transparente, automações locais e suporte a IA offline e em nuvem.
 
 ## O que é

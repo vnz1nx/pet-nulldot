@@ -1,5 +1,7 @@
 # Null-Dot (`pet-nulldot`)
 
+![Preview de pet-nulldot](./docs/preview.png)
+
 Agente desktop autônomo multi-modelo com mascote interativo em overlay transparente, automações locais e suporte a IA offline e em nuvem.
 
 ## O que é
@@ -61,6 +63,12 @@ npm run build:deb
 ### Stack principal
 - **Desktop & UI:** Electron 37, React 19, TypeScript, Vite, Tailwind CSS v4
 - **Agente & Automação:** Node.js, WebSocket (`ws`), Zod, `node-cron`, Playwright Core, Python
+
+## Decisões Técnicas & Aprendizados
+
+- **Roteamento multi-modelo com fallback offline automático (`server/providers/router.ts`):** verificar a tabela de rotas IPv4 do Linux (`/proc/net/route`) antes de chamar provedores em nuvem evita timeouts travando a UI e alterna imediatamente para modelos locais (Ollama / Bonsai).
+- **Segurança explícita antes de comandos destrutivos (`server/agent/tools.ts` + `approvals.ts`):** em vez de confiar cegamente no LLM para executar shell, expressões de alto risco (`rm -rf`, `sudo`, `dd`, `mkfs`, `git push/reset --hard`, `apt remove`) são retidas em uma fila de aprovação humana no painel.
+- **Desacoplamento Electron ↔ Backend local:** manter o motor de agente em servidor HTTP/WebSocket local (`127.0.0.1:3847`) permite reiniciar a interface ou integrar ferramentas externas (como o TaskHub) sem perder contexto de sessão.
 
 ---
 
